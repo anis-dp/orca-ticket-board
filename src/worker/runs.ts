@@ -205,8 +205,10 @@ export async function onAgentStatus(ctx: Ctx, e: StatusEvent): Promise<void> {
     const run = t.run!
     if (!run.terminalId && e.terminalId) run.terminalId = e.terminalId
     const prev = run.state
-    // Orca reports `done` ~2 s after launch, while the agent idles before its prompt lands: not finished.
-    if (e.state === 'done' && prev === 'starting') return null
+    // Orca reports `done` while the CLI idles before its prompt lands (seen live: working → done → working
+    // within seconds of launch). Real finishes are settled by complete_ticket / submit_review anyway.
+    const early = Date.now() - run.startedAt < Number(process.env.TICKET_BOARD_EARLY_DONE_MS ?? 30_000)
+    if (e.state === 'done' && (prev === 'starting' || early)) return null
     // An agent that stops after ask_question is waiting on the person, not finished.
     const next: RunState = e.state === 'done' && t.questions.some((q) => q.status === 'open') ? 'waiting' : e.state
     if (next === prev) return null

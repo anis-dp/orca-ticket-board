@@ -9,6 +9,7 @@ import type { Ticket } from '../protocol'
 import * as main from './index'
 
 process.env.TICKET_BOARD_MCP_PORT = '0'
+process.env.TICKET_BOARD_EARLY_DONE_MS = '0' // status tests send `done` right after launch
 
 // A failing assert skips its test's deactivate(); close every worker at the end so its MCP
 // server can't keep the run alive.
@@ -700,5 +701,21 @@ test('runtime state is one storage value per ticket, without the note text; unto
   // Runtime survives a reload from storage, merged with the note.
   const t = (await worker.request('board.get', { boardId })).tickets.find((x) => x.key === 'DEMO-2')!
   assert.deepEqual([t.priority, t.title], ['high', 'Second task'])
+  await worker.deactivate()
+})
+
+test('an idle `done` in the first seconds after launch is not a finished reviewer (seen live)', async () => {
+  const { worker, call, get } = await workDone('auto')
+  await call('complete_ticket', { key: 'APP-1', summary: 'v1' })
+  process.env.TICKET_BOARD_EARLY_DONE_MS = '30000'
+  try {
+    for (const state of ['working', 'done', 'working'] as const)
+      await worker.emit('agent.status.changed', { workspaceId: 'ws-1', paneKey: 'r', terminalId: 'term-v', state, receivedAt: Date.now() })
+  } finally {
+    process.env.TICKET_BOARD_EARLY_DONE_MS = '0'
+  }
+  const t = await get()
+  assert.deepEqual([t.stageId, t.run?.state], ['ai-review', 'working'])
+  assert.ok(!t.comments.some((c) => /stopped without a verdict/.test(c.markdown)))
   await worker.deactivate()
 })

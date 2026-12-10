@@ -11,7 +11,7 @@ this fork; nothing goes upstream.
 | P3 | TechLead task packs on the board | ✅ done 2026-12-10 |
 | P4 | Labels UI + filters + project views | ✅ done 2026-12-10 |
 | P5 | Depends on | ✅ done 2026-12-10 |
-| P6 | Approval: automated (Claude Opus 5.5, medium) or HITL | ✅ built 2026-12-10 · live reviewer run pending Claude CLI onboarding |
+| P6 | Approval: automated (Claude Opus 5.5, medium) or HITL | ✅ done 2026-12-10 (live reviewer run confirmed) |
 | P7 | README, screenshots, 0.2.0 tag | planned |
 
 All shapes start in `src/protocol.ts`, as that file's header asks.
@@ -394,7 +394,7 @@ In Progress ─agent done─▶ hitl ─▶ Review ─person: Approve─▶ Done
                                    └ changes requested, round = 2 ─▶ Review + notification (falls back to you)
 ```
 
-### Built (P6) ✅, live check pending
+### Built (P6) ✅, confirmed live
 
 - Approval per ticket (`approval:` in the note; runtime for pack tasks), board default, reviewer
   config (agent, model, effort, 1–5 rounds) in settings. Stages gain **AI Review** (`isAutoReview`);
@@ -414,11 +414,16 @@ In Progress ─agent done─▶ hitl ─▶ Review ─person: Approve─▶ Done
   with 186 pack tasks overflowed it (since P3, runtime saves failed with packs shown; also the P4
   delete error). Runtime is now one value per ticket (`rt:<board>:<key>`) without the note text;
   untouched pack tasks aren't stored; only changed tickets are written; the old array is removed.
-- **Live check blocked:** every Claude Orca starts in a terminal on this Mac stops at Claude Code's
-  first-run onboarding (`~/.claude.json` has no onboarding record), so the reviewer never got its
-  prompt. Owner: Andrii, one-time: run `claude` in a terminal and finish onboarding. Blocks: the
-  live confirmation that Orca reports the reviewer's status and that `submit_review` lands.
-- Tests 24/24.
+- **Live check (after Claude Code's one-time terminal onboarding and the Bypass Permissions
+  acceptance, done by Andrii):** the reviewer ran as `claude … --model claude-opus-5-5 --effort
+  medium` ("Opus 5.5 with medium effort"), Orca reported its status, `submit_review` landed, the
+  ticket went to Done and the note got `review: approved by claude (round 1)`.
+- **Found live:** Orca reports `working → done → working` within seconds of a launch while the
+  prompt is delivered; the early `done` sent the review to a person. A `done` in the first 30 s of a
+  run is now ignored (`TICKET_BOARD_EARLY_DONE_MS`, 0 in tests).
+- Orca drops the launch prompt if the CLI sits on a blocking screen (onboarding, Bypass
+  Permissions); the run then idles. Restart it once the screen is answered.
+- Tests 25/25.
 
 ### Starting the reviewer with a fixed model (D3)
 
