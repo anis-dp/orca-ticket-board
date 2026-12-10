@@ -4,7 +4,7 @@
 // interleave a read-modify-write and lose an update.
 import type { JsonValue } from 'orca/worker'
 import type { Board, Stage, Ticket } from '../protocol'
-import { defaultVaultPath, deleteNote, readNotes, writeIndex, writeNote, type NoteDef } from './vault'
+import { defaultVaultPath, deleteNote, readNotes, readPacks, statusOf, writeIndex, writeNote, type NoteDef } from './vault'
 
 type Storage = {
   get(key: string): Promise<JsonValue | null>
@@ -67,6 +67,7 @@ export function createStore(storage: Storage, onChange: (boardId: string, ticket
     if (b) {
       b.vaultPath ??= defaultVaultPath()
       b.prefixes ??= {}
+      b.showPacks ??= true
     }
     return b
   }
@@ -78,12 +79,16 @@ export function createStore(storage: Storage, onChange: (boardId: string, ticket
   async function tickets(b: Board): Promise<Ticket[]> {
     const byKey = new Map((await runtime(b.id)).map((t) => [t.key, t]))
     const fresh: Ticket[] = []
-    const out = (await readNotes(b)).map((n: NoteDef) => {
+    const notes = [...(await readNotes(b)), ...(await readPacks(b))]
+    const out = notes.map((n: NoteDef) => {
       const { createdAt, ...def } = n
       const known = byKey.get(n.key)
+      // A pack task's note only says in_progress: keep the board's own stage (In Progress vs Review) while they agree.
+      if (n.pack && known && statusOf(b, known.stageId).status === statusOf(b, n.stageId).status) def.stageId = known.stageId
       const t: Ticket = known
         ? { ...known, ...def }
-        : { id: newId('t_'), boardId: b.id, position: 0, createdAt, updatedAt: createdAt, run: null, comments: [], tasks: [], questions: [], ...def }
+        : // A stable id from the key: a note read twice before anything is saved is still one ticket.
+          { id: `t_${n.key.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`, boardId: b.id, position: 0, createdAt, updatedAt: createdAt, priority: 'none', agent: null, repos: [], run: null, comments: [], tasks: [], questions: [], ...def }
       if (!known) fresh.push(t)
       return t
     })
@@ -160,6 +165,7 @@ export function createStore(storage: Storage, onChange: (boardId: string, ticket
         projectId: null,
         vaultPath: defaultVaultPath(),
         prefixes: {},
+        showPacks: true,
         defaultAgent,
         stages: defaultStages(),
         createdAt: Date.now()

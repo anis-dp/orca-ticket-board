@@ -374,6 +374,9 @@ function renderCard(t: Ticket, stageIndex: number) {
     h(
       'span',
       { class: 'card-meta' },
+      t.pack ? h('span', { class: 'project-chip pack', title: `TechLead pack: projects/${t.pack.vaultProject}/initiatives/…${t.pack.initiative}` }, t.pack.initiative) : null,
+      t.pack?.lane ? h('span', { class: 'project-chip', title: 'Lane' }, `[${t.pack.lane}]`) : null,
+      t.pack?.jira ? h('span', { class: 'mono small muted' }, t.pack.jira) : null,
       ...[...new Set([t.project, ...t.repos.map((r) => r.name)].filter((x): x is string => !!x))].map((name) => h('span', { class: 'project-chip', title: `Orca project ${name}` }, name)),
       t.repos.some((r) => r.links.some((l) => l.kind === 'pr')) ? h('span', { class: 'muted', title: 'Has a pull request' }, '⇅') : null,
       t.run || t.agent ? h('span', { class: 'agent-badge' }, agentOf(t)) : null,
@@ -713,7 +716,10 @@ function renderSide(t: Ticket): Child[] {
     h(
       'div',
       { class: 'meta muted small' },
-      h('div', {}, `Project: ${t.project ?? 'none (runs in the vault)'}`),
+      t.pack
+        ? h('div', {}, `TechLead task ${t.pack.sequence} of ${t.pack.initiative}${t.pack.jira ? ` · ${t.pack.jira}` : ''} · repo: ${t.pack.repoPath ?? 'vault-only'}. Edit it in its note.`)
+        : h('div', {}, `Project: ${t.project ?? 'none (runs in the vault)'}`),
+      t.dependsOn.length ? h('div', {}, `Depends on: ${t.dependsOn.join(', ')}`) : null,
       t.notePath ? h('div', { class: 'row' }, h('span', { class: 'mono grow', title: t.notePath }, t.notePath.split('/').pop()!), h('button', { class: 'small', onclick: () => void req('note.open', { ticketId: t.id }) }, 'Open note')) : null,
       h('div', {}, `Created ${ago(t.createdAt)} · updated ${ago(t.updatedAt)}`)
     ),
@@ -849,6 +855,7 @@ function openSettings() {
   const b: Board = snap.board
   const name = h('input', { value: b.name, required: true, maxlength: 80 })
   const vault = h('input', { value: b.vaultPath, required: true, maxlength: 1000, class: 'mono' })
+  const packs = h('input', { type: 'checkbox', checked: b.showPacks !== false })
   const project = h('select', {}, h('option', { value: b.projectId ?? '', selected: true }, b.projectId ? 'Loading projects…' : 'Loading…'))
   const agent = h('select', {}, ...[...new Set([b.defaultAgent, ...snap.agents])].map((a) => h('option', { value: a, selected: a === b.defaultAgent }, a)))
   const stageInputs = b.stages.map((st) => h('input', { value: st.name, required: true, maxlength: 40, 'aria-label': `Stage name (${st.name})` }))
@@ -866,6 +873,7 @@ function openSettings() {
     [
       h('label', { class: 'field' }, h('span', {}, 'Name'), name),
       h('label', { class: 'field' }, h('span', {}, 'Vault'), vault, h('small', { class: 'muted' }, 'Tickets are notes in tickets/<project>/ of this folder. No-project tickets run here.')),
+      h('label', { class: 'row' }, packs, h('span', {}, 'Show active TechLead task packs (projects/*/initiatives/*/3. tasks/)')),
       h('label', { class: 'field' }, h('span', {}, 'Default project'), project, h('small', { class: 'muted' }, 'Preselected for new tickets. Its worktrees without a ticket show as untracked sessions.')),
       h('label', { class: 'field' }, h('span', {}, 'Default agent'), agent),
       h(
@@ -878,7 +886,7 @@ function openSettings() {
     async () => {
       const s: BoardSnapshot = await req('board.update', {
         boardId: b.id,
-        patch: { name: name.value.trim(), vaultPath: vault.value.trim(), projectId: project.value || null, defaultAgent: agent.value, stages: b.stages.map((st, i) => ({ ...st, name: stageInputs[i].value.trim() || st.name })) }
+        patch: { name: name.value.trim(), vaultPath: vault.value.trim(), showPacks: packs.checked, projectId: project.value || null, defaultAgent: agent.value, stages: b.stages.map((st, i) => ({ ...st, name: stageInputs[i].value.trim() || st.name })) }
       })
       setSnap(s, true)
     }

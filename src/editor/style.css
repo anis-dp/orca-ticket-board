@@ -215,3 +215,4 @@ time { font-size: 10px; color: var(--muted-fg); }
 .link-chip { display: inline-flex; align-items: center; gap: 2px; font-size: 11px; padding: 0 2px 0 6px; border-radius: 999px; background: var(--muted); }
 .link-chip a { color: inherit; }
 .small-input { font-size: 12px; padding: 2px 6px; }
+.project-chip.pack { border-style: dashed; }

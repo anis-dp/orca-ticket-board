@@ -8,7 +8,7 @@ this fork; nothing goes upstream.
 | P0 | Fork setup, replace the installed plugin | ✅ done 2026-12-10 |
 | P1 | One global board, tickets stored as vault notes (`brain/tickets/`) | ✅ done 2026-12-10 |
 | P2 | Repo modes + runtime repos + project labels | ✅ done 2026-12-10 |
-| P3 | TechLead task packs on the board | planned |
+| P3 | TechLead task packs on the board | ✅ done 2026-12-10 |
 | P4 | Labels UI + filters + project views | planned |
 | P5 | Depends on | planned |
 | P6 | Approval: automated (Claude Opus 5.5, medium) or HITL | planned |
@@ -250,7 +250,34 @@ limit is hit; `get_ticket` has the full list).
 
 ---
 
-## P3. TechLead task packs on the board (D2)
+## P3. TechLead task packs on the board (D2) ✅
+
+Built as below, with these specifics:
+
+- Packs come from `projects/<p>/initiatives/<n>. <st> - <slug>/3. tasks/`. Initiatives lettered
+  `x`/`c` and packs with no open/blocked/in_progress task are skipped; cancelled tasks too.
+- File names with a lane and a Jira segment (`2. b - [qa] - AICO-1 - slug.md`) are read; `jira:`
+  in frontmatter wins. Key = `<initiative prefix>-<sequence>` (e.g. `COMP-10`); `depends_on: [1, 2]`
+  → same-pack keys (shown in the drawer; gating is P5).
+- `project_path` from the index frontmatter or its Meta line; `vault-only` → runs in the vault.
+  A path that is not a registered Orca Git project (e.g. a parent folder such as
+  `~/Documents/measurabl`) refuses In Progress with the `orca repo add` hint.
+- The board writes only `status`, `updated`, the file letter (old stem in `aliases:` as
+  `<stem> · <initiative>`) and a `## Outcome` at the end. It writes only when the board moved the
+  task: a status it doesn't know (legacy `ready`) is left as written. Title/description edits and
+  delete are refused. Review vs In Progress is kept in runtime (the note says in_progress).
+- The agent prompt opens with TechLead's hand-off line (`Execute <note> with
+  developer-task-execution; Jira <key>; respect blast_radius; stop at exit criteria`).
+- Board setting "Show active TechLead task packs" (on by default); the watcher also follows
+  `projects/**/3. tasks/`.
+- Found in the live check: 186 pack tasks overflowed Orca's 1 MiB panel answer. The board now
+  sends a 1,200-character preview of each pack task (451 KB); the note and `get_ticket` have the
+  full text.
+- Found by the tests: notes read before anything was saved got a new random id per read; ids are
+  now derived from the key.
+- Not built: renaming the initiative folder to `w` when its first task starts (the TechLead skill
+  rule). Do it by hand or with the skill.
+- Tests 14/14; read-only live check against the vault (9 packs, 186 tasks, vault unchanged).
 
 TechLead (`techlead-plan-decomposition`) keeps writing its packs where it does today:
 `projects/<repo>/initiatives/<n>. <st> - <slug>/3. tasks/<n>. <st> - [<lane>] - <slug>.md`, with

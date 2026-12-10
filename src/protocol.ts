@@ -25,8 +25,10 @@ export interface Board {
   projectId: string | null
   /** The vault (absolute path) whose `tickets/<project>/` notes hold this board's tickets. */
   vaultPath: string
-  /** Key prefix per project folder ('data-manager' → 'DM'). No-project tickets use keyPrefix. */
+  /** Key prefix per project folder ('data-manager' → 'DM') and per pack ('pack:<project>/<initiative>'). */
   prefixes: Record<string, string>
+  /** Show active TechLead packs (projects/<p>/initiatives/<i>/3. tasks/) on the board. */
+  showPacks: boolean
   defaultAgent: AgentKind
   stages: Stage[] // ordered columns
   createdAt: number
@@ -60,6 +62,17 @@ export interface RepoLink {
   title?: string
   at: number
   by: Author
+}
+
+/** A TechLead work task shown on the board in place (`projects/<p>/initiatives/<i>/3. tasks/`). */
+export interface PackInfo {
+  vaultProject: string // 'measurabl', 'inveniam.io' …
+  initiative: string // initiative slug, e.g. 'dq6-billai-automation'
+  sequence: number
+  lane: string | null // 'devops' | 'qa' | 'doc' | 'q'
+  jira: string | null
+  /** The pack index's project_path: a repo path, or null for vault-only. */
+  repoPath: string | null
 }
 
 /** A repo the ticket touches. `primary` is where its agent starts; agents add `linked` ones with add_repo. */
@@ -113,6 +126,10 @@ export interface Ticket {
   /** Orca project (repo) name; null = no project (the agent runs in the vault). Decides the note's folder. */
   project: string | null
   repoMode: RepoMode
+  /** Set for TechLead pack tasks: the board only changes their status, letter and ## Outcome. */
+  pack: PackInfo | null
+  /** Keys of tickets this one depends on (gating comes in P5). */
+  dependsOn: string[]
   /** Primary + linked repos with their worktrees and links (note frontmatter `repos:`). */
   repos: TicketRepo[]
   /** Note path relative to board.vaultPath; null until first written. */
@@ -177,7 +194,7 @@ declare module 'orca' {
     'board.create': { input: { name: string; keyPrefix: string }; output: BoardSnapshot }
     'board.get': { input: { boardId: string }; output: BoardSnapshot }
     'board.update': {
-      input: { boardId: string; patch: Partial<Pick<Board, 'name' | 'projectId' | 'vaultPath' | 'defaultAgent' | 'stages'>> }
+      input: { boardId: string; patch: Partial<Pick<Board, 'name' | 'projectId' | 'vaultPath' | 'showPacks' | 'defaultAgent' | 'stages'>> }
       output: BoardSnapshot
     }
     /** Orca projects (git repos) to pick from for board.projectId. */

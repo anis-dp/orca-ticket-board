@@ -16,8 +16,8 @@ import { addLink, findProject, linkFrom, repoOf, upsertRepo } from './repos'
 const PRIORITIES: Priority[] = ['none', 'low', 'medium', 'high', 'urgent']
 const STATUS_ITEM = 'agents'
 let server: Server | null = null
-/** Watches each board's `<vault>/tickets/` so notes edited in Obsidian show on the board. */
-const watchers = new Map<string, { path: string; watcher: FSWatcher }>()
+/** Watches each board's `<vault>/tickets/` (and `projects/` for packs) so Obsidian edits show on the board. */
+const watchers = new Map<string, { path: string; watchers: FSWatcher[] }>()
 
 const agentId = (v: unknown) => text(v, 'agent', 40)
 const priority = (v: unknown): Priority => (PRIORITIES.includes(v as Priority) ? (v as Priority) : fail(`priority must be one of ${PRIORITIES.join(', ')}`))
@@ -79,33 +79,46 @@ export default function activate(orca: OrcaWorkerApi): void {
   const { store } = ctx
 
   async function ensureWatch(board: Board) {
-    const path = join(board.vaultPath, TICKETS_DIR)
+    const path = `${board.vaultPath}|${board.showPacks}`
     if (watchers.get(board.id)?.path === path) return
-    watchers.get(board.id)?.watcher.close()
+    watchers.get(board.id)?.watchers.forEach((w) => w.close())
     watchers.delete(board.id)
-    try {
-      await mkdir(path, { recursive: true })
-      let timer: ReturnType<typeof setTimeout> | null = null
-      const watcher = watch(path, { recursive: true }, () => {
-        if (timer) clearTimeout(timer)
-        timer = setTimeout(() => {
-          orca.panels.post('board.changed', { boardId: board.id })
-          refreshOverview().catch(() => {})
-        }, 300)
-      })
-      watcher.on('error', (e) => orca.log(`watch ${path} failed: ${e}`))
-      watcher.unref() // never keeps the worker (or a test run) alive on its own
-      watchers.set(board.id, { path, watcher })
-    } catch (e) {
-      orca.log(`cannot watch ${path}: ${e}`)
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const changed = () => {
+      if (timer) clearTimeout(timer)
+      timer = setTimeout(() => {
+        orca.panels.post('board.changed', { boardId: board.id })
+        refreshOverview().catch(() => {})
+      }, 300)
     }
+    const open = (dir: string, only?: (file: string) => boolean) => {
+      try {
+        const w = watch(dir, { recursive: true }, (_e, file) => (!only || (file && only(String(file)))) && changed())
+        w.on('error', (e) => orca.log(`watch ${dir} failed: ${e}`))
+        w.unref() // never keeps the worker (or a test run) alive on its own
+        return [w]
+      } catch (e) {
+        orca.log(`cannot watch ${dir}: ${e}`)
+        return []
+      }
+    }
+    const tickets = join(board.vaultPath, TICKETS_DIR)
+    await mkdir(tickets, { recursive: true }).catch(() => {})
+    const list = [...open(tickets), ...(board.showPacks ? open(join(board.vaultPath, 'projects'), (f) => f.includes('3. tasks')) : [])]
+    watchers.set(board.id, { path, watchers: list })
   }
 
   const snapshot = async (boardId: string): Promise<BoardSnapshot> => {
     const { board, tickets } = await store.load(boardId)
     await ensureWatch(board)
-    return { board, tickets, sessions: await sessionsFor(ctx, board, tickets), agents: AGENTS }
+    return { board, tickets: tickets.map(forBoard), sessions: await sessionsFor(ctx, board, tickets), agents: AGENTS }
   }
+  // Orca caps a panel answer at 1 MiB, and real packs hold long specs: the board shows a pack task's
+  // opening only (it is read-only here); the note has the rest, and get_ticket gives agents all of it.
+  const PREVIEW = 1200
+  const forBoard = (t: Ticket): Ticket =>
+    t.pack && t.description.length > PREVIEW ? { ...t, description: `${t.description.slice(0, PREVIEW)}\n\n… (open the note for the full task)` } : t
+
   const byId = (ticketId: unknown) => {
     const id = text(ticketId, 'ticketId', 40)
     return (t: Ticket) => t.id === id
@@ -125,6 +138,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await store.editBoard(id, (board, tickets) => {
       if (patch.name !== undefined) board.name = text(patch.name, 'name', 80)
       if (patch.projectId !== undefined) board.projectId = patch.projectId === null ? null : text(patch.projectId, 'projectId', 200)
+      if (patch.showPacks !== undefined) board.showPacks = patch.showPacks === true
       if (patch.vaultPath !== undefined) {
         const path = text(patch.vaultPath, 'vaultPath', 1000)
         if (!isAbsolute(path)) fail('vaultPath must be an absolute path')
@@ -169,6 +183,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         project,
         repoMode,
         repos: [],
+        pack: null,
+        dependsOn: [],
         notePath: null,
         title,
         description,
@@ -192,6 +208,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('ticket.update', ({ ticketId, patch }) =>
     store.editTicket(byId(ticketId), (t) => {
+      if (t.pack && (patch.title !== undefined || patch.description !== undefined)) fail(`${t.key} is a TechLead task: edit its note in the vault`, 'conflict')
       if (patch.title !== undefined) t.title = text(patch.title, 'title', 300)
       if (patch.description !== undefined) t.description = text(patch.description, 'description', 50000, true)
       if (patch.priority !== undefined) t.priority = priority(patch.priority)
@@ -214,6 +231,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('ticket.delete', async ({ ticketId }) => {
     await store.editTicket(byId(ticketId), (t, _board, tickets) => {
+      if (t.pack) fail(`${t.key} is a TechLead task: cancel it in its pack, not here`, 'conflict')
       tickets.splice(tickets.indexOf(t), 1)
       tickets.filter((x) => x.stageId === t.stageId).sort((a, b) => a.position - b.position).forEach((x, i) => (x.position = i))
     })
@@ -337,7 +355,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 }
 
 export function deactivate(): Promise<void> {
-  for (const { watcher } of watchers.values()) watcher.close()
+  for (const w of watchers.values()) w.watchers.forEach((x) => x.close())
   watchers.clear()
   return new Promise((resolve) => {
     if (!server) return resolve()

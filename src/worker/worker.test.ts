@@ -1,6 +1,6 @@
 // The worker over a mock host: board + tickets (as notes in a temp vault), agent start, status →
 // Review, comments typed into the terminal, and one MCP round trip against the real HTTP server.
-import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
@@ -370,5 +370,81 @@ test('a person adds and removes repos and links; the primary stays', async () =>
   assert.deepEqual(t.repos.map((r) => r.name), ['app'])
   const prompt = (await worker.request('board.get', { boardId })).tickets[0] as Ticket
   assert.equal(prompt.repos.length, 1)
+  await worker.deactivate()
+})
+
+/** A TechLead pack like the vault's: index with project_path on the Meta line, tasks with lanes and Jira keys. */
+function writePack(vault: string): string {
+  const fm = (lines: string[]) => `---\n${lines.join('\n')}\n---\n`
+  const put = (dir: string, file: string, text: string) => {
+    mkdirSync(join(vault, dir), { recursive: true })
+    writeFileSync(join(vault, dir, file), text)
+  }
+  const dir = 'projects/measurabl/initiatives/1. w - demo-pack/3. tasks'
+  put(dir, '0. task - index.md', fm(['title: Demo — Task Index', 'kind: task', 'task_role: index', 'status: active']) + '\n> - **Product repo (`project_path`):** `/r/app`\n')
+  put(dir, '1. o - BLAI-1 - first-task.md', fm(['title: First task', 'kind: task', 'task_role: work', 'status: open', 'sequence: 1', 'jira: BLAI-1', 'depends_on: []', 'blast_radius:', '  in_scope:', '    - src/a.ts', 'aliases:', '  - 1. o - first-task · demo-pack']) + '\n# First task\n\n## Objective\n\nDo A.\n')
+  put(dir, '2. b - [qa] - second-task.md', fm(['title: Second task', 'kind: task', 'task_role: work', 'status: blocked', 'sequence: 2', 'depends_on: [1]']) + '\n# Second task\n\nCheck A.\n')
+  put(dir, '3. x - done-task.md', fm(['title: Done task', 'kind: task', 'status: done', 'sequence: 3']) + '\nDone.\n')
+  put(dir, '4. c - dropped.md', fm(['title: Dropped', 'kind: task', 'status: cancelled', 'sequence: 4']) + '\nNo.\n')
+  put(dir, '5. o - legacy.md', fm(['title: Legacy status', 'kind: task', 'status: ready', 'sequence: 5']) + '\nOld.\n')
+  put('projects/measurabl/initiatives/2. x - old-pack/3. tasks', '1. o - stale.md', fm(['title: Stale', 'status: open', 'sequence: 1']) + '\n')
+  put('projects/inveniam.io/initiatives/3. w - all-done/3. tasks', '1. x - only.md', fm(['title: Only', 'status: done', 'sequence: 1']) + '\n')
+  return dir
+}
+
+test('TechLead packs show in place; the board changes only status, letter, aliases and Outcome', async () => {
+  const { host, worker, boardId, vault } = await setup()
+  const dir = writePack(vault)
+  const get = async () => (await worker.request('board.get', { boardId })).tickets as Ticket[]
+  const byKey = async (k: string) => (await get()).find((t) => t.key === k)!
+  let tickets = await get()
+  assert.deepEqual(tickets.filter((t) => t.pack).map((t) => [t.key, t.stageId]).sort(), [['DEMO-1', 'todo'], ['DEMO-2', 'todo'], ['DEMO-3', 'done'], ['DEMO-5', 'todo']])
+  const first = tickets.find((t) => t.key === 'DEMO-1')!
+  assert.deepEqual(first.pack, { vaultProject: 'measurabl', initiative: 'demo-pack', sequence: 1, lane: null, jira: 'BLAI-1', repoPath: '/r/app' })
+  assert.match(first.description, /## Objective\n\nDo A\./)
+  const second = tickets.find((t) => t.key === 'DEMO-2')!
+  assert.deepEqual([second.pack?.lane, second.dependsOn], ['qa', ['DEMO-1']])
+
+  // Other board writes leave pack notes alone, a status the board doesn't know included.
+  const legacyBefore = note(vault, `${dir}/5. o - legacy.md`)
+  await worker.request('ticket.create', { boardId, title: 'Unrelated' })
+  assert.equal(note(vault, `${dir}/5. o - legacy.md`), legacyBefore)
+  assert.ok(!readFileSync(join(vault, 'tickets/0. tickets - index.md'), 'utf8').includes('DEMO-'))
+
+  await assert.rejects(worker.request('ticket.update', { ticketId: first.id, patch: { title: 'x' } }), /TechLead task: edit its note/)
+  await assert.rejects(worker.request('ticket.delete', { ticketId: first.id }), /cancel it in its pack/)
+
+  // In Progress: a worktree of the pack's repo, with TechLead's hand-off line.
+  await worker.request('ticket.move', { ticketId: first.id, stageId: 'progress' })
+  const create = (host.callsOf('workspace.create') as { projectId: string; prompt: string }[]).at(-1)!
+  assert.equal(create.projectId, 'proj-1')
+  assert.ok(create.prompt.startsWith(`Execute ${join(vault, dir)}/1. w - BLAI-1 - first-task.md with developer-task-execution; Jira BLAI-1; respect blast_radius; stop at exit criteria.`))
+  assert.deepEqual(readdirSync(join(vault, dir)).filter((f) => f.startsWith('1.')), ['1. w - BLAI-1 - first-task.md'])
+  let text = note(vault, `${dir}/1. w - BLAI-1 - first-task.md`)
+  assert.match(text, /\nstatus: in_progress\n/)
+  assert.match(text, /\nblast_radius:\n  in_scope:\n    - src\/a\.ts\n/)
+  assert.match(text, /aliases:\n  - 1\. o - first-task · demo-pack\n  - 1\. o - BLAI-1 - first-task · demo-pack\n/)
+  assert.match(text, /\n# First task\n\n## Objective\n\nDo A\.\n$/)
+  assert.deepEqual((await byKey('DEMO-1')).repos.map((r) => [r.name, r.role]), [['app', 'primary']])
+
+  // Review is still in_progress in the vault; the board keeps its own stage.
+  await worker.request('ticket.move', { ticketId: first.id, stageId: 'review' })
+  assert.equal((await byKey('DEMO-1')).stageId, 'review')
+
+  const call = await mcpClient(worker)
+  assert.equal((await call('complete_ticket', { key: 'DEMO-1', summary: 'Done in PR #3.' })).error, false)
+  text = note(vault, `${dir}/1. w - BLAI-1 - first-task.md`)
+  assert.match(text, /## Objective\n\nDo A\.\n\n## Outcome\n\nDone in PR #3\.\n$/)
+
+  // A blocked task moved within Backlog/Todo stays blocked; Done renames to x.
+  await worker.request('ticket.move', { ticketId: second.id, stageId: 'backlog' })
+  assert.match(note(vault, `${dir}/2. b - [qa] - second-task.md`), /\nstatus: blocked\n/)
+  await worker.request('ticket.move', { ticketId: first.id, stageId: 'done' })
+  assert.match(note(vault, `${dir}/1. x - BLAI-1 - first-task.md`), /\nstatus: done\n/)
+
+  // Packs can be hidden.
+  await worker.request('board.update', { boardId, patch: { showPacks: false } })
+  tickets = await get()
+  assert.equal(tickets.filter((t) => t.pack).length, 0)
   await worker.deactivate()
 })

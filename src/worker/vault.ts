@@ -5,7 +5,7 @@
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
-import type { Board, Priority, RepoMode, Ticket, TicketRepo } from '../protocol'
+import type { Board, PackInfo, Priority, RepoMode, Ticket, TicketRepo } from '../protocol'
 
 export const TICKETS_DIR = 'tickets'
 export const NO_PROJECT = 'no-project'
@@ -38,7 +38,7 @@ const keyNumber = (key: string) => Number(/-(\d+)$/.exec(key)?.[1] ?? 0)
 /** Next key in the ticket's project folder: <prefix>-<max n + 1>. The note's file number is the same n. */
 export function nextKey(board: Board, tickets: Ticket[], project: string | null): string {
   const folder = folderOf(project)
-  const n = Math.max(0, ...tickets.filter((t) => folderOf(t.project) === folder).map((t) => keyNumber(t.key)))
+  const n = Math.max(0, ...tickets.filter((t) => !t.pack && folderOf(t.project) === folder).map((t) => keyNumber(t.key)))
   return `${prefixFor(board, folder)}-${n + 1}`
 }
 
@@ -169,9 +169,8 @@ const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').repla
 // ── read ───────────────────────────────────────────────────────────────────────────────────
 
 /** What a note defines. Merged over the runtime ticket by key (store.ts). */
-export type NoteDef = Pick<Ticket, 'key' | 'title' | 'description' | 'stageId' | 'priority' | 'agent' | 'project' | 'repoMode' | 'repos' | 'summary' | 'notePath'> & {
-  createdAt: number
-}
+export type NoteDef = Pick<Ticket, 'key' | 'title' | 'description' | 'stageId' | 'project' | 'repoMode' | 'pack' | 'dependsOn' | 'summary' | 'notePath'> &
+  Partial<Pick<Ticket, 'priority' | 'agent' | 'repos'>> & { createdAt: number } // pack tasks keep these in runtime
 
 const exists = (p: string) => stat(p).then(() => true, () => false)
 
@@ -205,6 +204,8 @@ export async function readNotes(board: Board): Promise<NoteDef[]> {
         project,
         repoMode: REPO_MODES.includes(repoMode) ? repoMode : project ? 'manual' : 'none',
         repos: reposOf(valueOf(blocks, 'repos')),
+        pack: null,
+        dependsOn: list(valueOf(blocks, 'depends_on')).map((x) => x.toUpperCase()),
         createdAt: info.birthtimeMs || info.mtimeMs
       })
     }
@@ -216,6 +217,7 @@ export async function readNotes(board: Board): Promise<NoteDef[]> {
 
 /** Writes the ticket's note when its content changed: creates, updates, and renames on a status-letter change. */
 export async function writeNote(board: Board, t: Ticket): Promise<void> {
+  if (t.pack) return writePackNote(board, t)
   const folder = folderOf(t.project)
   const { status, letter } = statusOf(board, t.stageId)
   const oldAbs = t.notePath ? join(board.vaultPath, t.notePath) : null
@@ -275,12 +277,13 @@ function newBlocks(t: Ticket, folder: string, letter: string, slug: string): Blo
 }
 
 export async function deleteNote(board: Board, t: Ticket): Promise<void> {
-  if (t.notePath) await rm(join(board.vaultPath, t.notePath), { force: true })
+  if (t.notePath && !t.pack) await rm(join(board.vaultPath, t.notePath), { force: true })
 }
 
 /** Regenerates `tickets/0. tickets - index.md` when its table changed. */
 export async function writeIndex(board: Board, tickets: Ticket[]): Promise<void> {
   const stageName = (id: string) => board.stages.find((s) => s.id === id)?.name ?? id
+  tickets = tickets.filter((t) => !t.pack) // packs have their own 0. task - index
   const folders = [...new Set(tickets.map((t) => folderOf(t.project)))].sort((a, b) => (a === NO_PROJECT ? 1 : b === NO_PROJECT ? -1 : a.localeCompare(b)))
   const sections = folders.map((f) => {
     const rows = tickets
@@ -296,4 +299,115 @@ export async function writeIndex(board: Board, tickets: Ticket[]): Promise<void>
   const blocks = [scalar('title', 'Tickets — index'), scalar('kind', 'index'), scalar('updated', today()), blockList('tags', ['kind/index', 'task/ticket'])]
   await mkdir(dirname(abs), { recursive: true })
   await writeFile(abs, renderNote(blocks, body))
+}
+
+// ── TechLead packs, shown in place ─────────────────────────────────────────────────────────
+// `projects/<vaultProject>/initiatives/<n>. <st> - <slug>/3. tasks/<n>. <st> - [<lane>] - [<JIRA> - ]<slug>.md`
+// The board reads them and changes only `status`, the file's status letter (old stem kept in
+// `aliases:` as `<stem> · <initiative>`), `updated`, and a `## Outcome` section at the end.
+
+const PACK_FILE = /^(\d+(?:\.\d+)?)\. ([a-z]{1,3}) - (?:\[(\w+)\] - )?(?:([A-Z][A-Z0-9]+-\d+) - )?(.+)\.md$/
+const INITIATIVE_DIR = /^\d+(?:\.\d+)?\. ([a-z]{1,3}) - (.+)$/
+const LETTER: Record<string, string> = { open: 'o', blocked: 'b', in_progress: 'w', done: 'x', cancelled: 'c' }
+const ACTIVE_TASK = ['open', 'blocked', 'in_progress']
+
+/** project_path from the pack index: frontmatter, else the Meta line "(`project_path`):** `<path>`". */
+function packRepoPath(index: string | null): string | null {
+  if (!index) return null
+  const { blocks, body } = splitNote(index)
+  const path = str(valueOf(blocks, 'project_path')) || /\(`project_path`\):\*\*\s*`([^`]+)`/.exec(body)?.[1] || ''
+  return path && path !== 'vault-only' && path.startsWith('/') ? path : null
+}
+
+export async function readPacks(board: Board): Promise<NoteDef[]> {
+  if (!board.showPacks) return []
+  const out: NoteDef[] = []
+  const projectsDir = join(board.vaultPath, 'projects')
+  for (const project of await readdir(projectsDir, { withFileTypes: true }).catch(() => [])) {
+    if (!project.isDirectory()) continue
+    const initDir = join(projectsDir, project.name, 'initiatives')
+    for (const init of await readdir(initDir, { withFileTypes: true }).catch(() => [])) {
+      const im = INITIATIVE_DIR.exec(init.name)
+      if (!init.isDirectory() || !im || im[1] === 'x' || im[1] === 'c') continue // done / cancelled initiatives stay off the board
+      const tasksRel = join('projects', project.name, 'initiatives', init.name, '3. tasks')
+      const files = await readdir(join(board.vaultPath, tasksRel)).catch(() => [] as string[])
+      const tasks = []
+      for (const file of files) {
+        const m = PACK_FILE.exec(file)
+        if (!m || m[1] === '0') continue
+        const notePath = join(tasksRel, file)
+        const abs = join(board.vaultPath, notePath)
+        const [text, info] = await Promise.all([readFile(abs, 'utf8'), stat(abs)])
+        const { blocks, body } = splitNote(text)
+        if (str(valueOf(blocks, 'task_role')) === 'index') continue
+        tasks.push({ m, notePath, blocks, body, info })
+      }
+      const statusOfTask = (b: Block[]) => str(valueOf(b, 'status'))
+      if (!tasks.some((t) => ACTIVE_TASK.includes(statusOfTask(t.blocks)))) continue // nothing left to do
+      const prefix = (board.prefixes[`pack:${project.name}/${im[2]}`] ??= prefixFrom(im[2], new Set([board.keyPrefix, ...Object.values(board.prefixes)])))
+      const repoPath = packRepoPath(await readFile(join(board.vaultPath, tasksRel, '0. task - index.md'), 'utf8').catch(() => null))
+      for (const { m, notePath, blocks, body, info } of tasks) {
+        const status = statusOfTask(blocks)
+        if (status === 'cancelled') continue
+        const sequence = Number(str(valueOf(blocks, 'sequence'))) || Number(m[1])
+        const pack: PackInfo = { vaultProject: project.name, initiative: im[2], sequence, lane: m[3] ?? null, jira: str(valueOf(blocks, 'jira')) || m[4] || null, repoPath }
+        out.push({
+          key: `${prefix}-${sequence}`,
+          notePath,
+          title: str(valueOf(blocks, 'title')) || m[5],
+          ...parseBody(body),
+          stageId: stageFrom(board, '', status),
+          project: null,
+          repoMode: repoPath ? 'manual' : 'none',
+          pack,
+          dependsOn: list(valueOf(blocks, 'depends_on')).map((d) => `${prefix}-${d}`),
+          createdAt: info.birthtimeMs || info.mtimeMs
+        })
+      }
+    }
+  }
+  return out
+}
+
+/** Pack task status for a stage: Backlog/Todo keep a `blocked` task blocked. */
+function packStatus(board: Board, stageId: string, current: string): string {
+  const { status } = statusOf(board, stageId)
+  return status === 'open' && current === 'blocked' ? 'blocked' : status
+}
+
+export async function writePackNote(board: Board, t: Ticket): Promise<void> {
+  if (!t.notePath || !t.pack) return
+  const abs = join(board.vaultPath, t.notePath)
+  const current = await readFile(abs, 'utf8').catch(() => null)
+  if (current === null) return // TechLead renamed or removed it; the next read picks it up
+  const { blocks, body } = splitNote(current)
+  const was = str(valueOf(blocks, 'status'))
+  // Unchanged unless the board moved it: a status the board doesn't know (e.g. legacy `ready`) stays as written.
+  const moved = statusOf(board, stageFrom(board, '', was)).status !== statusOf(board, t.stageId).status
+  const status = moved ? packStatus(board, t.stageId, was) : was
+  const outcome = t.summary ? `## Outcome\n\n${t.summary.trim()}\n` : null
+  const hasOutcome = OUTCOME.exec(body)
+  let nextBody = body
+  if (outcome) {
+    if (hasOutcome) {
+      const after = body.slice(hasOutcome.index + hasOutcome[0].length)
+      const next = /^## /m.exec(after)
+      nextBody = body.slice(0, hasOutcome.index) + outcome + (next ? '\n' + after.slice(next.index) : '')
+    } else nextBody = body.replace(/\s*$/, '\n\n') + outcome
+  }
+  const file = basename(t.notePath)
+  const m = PACK_FILE.exec(file)
+  const newFile = m ? file.replace(/^(\d+(?:\.\d+)?)\. [a-z]{1,3} - /, `$1. ${LETTER[status] ?? m[2]} - `) : file
+  if (status === was && nextBody === body && newFile === file) return
+  setBlock(blocks, scalar('status', status))
+  setBlock(blocks, scalar('updated', today()))
+  if (newFile !== file) {
+    const alias = `${file.replace(/\.md$/, '')} · ${t.pack.initiative}`
+    const aliases = list(valueOf(blocks, 'aliases'))
+    if (!aliases.includes(alias)) setBlock(blocks, blockList('aliases', [...aliases, alias]))
+  }
+  const newPath = join(dirname(t.notePath), newFile)
+  await writeFile(join(board.vaultPath, newPath), renderNote(blocks, nextBody))
+  if (newPath !== t.notePath) await rm(abs, { force: true })
+  t.notePath = newPath
 }

@@ -61,6 +61,8 @@ export async function adoptSession(ctx: Ctx, input: { boardId: string; workspace
     const ticket: Ticket = {
       id: newId('t_'), boardId, key: nextKey(board, tickets, project), project, notePath: null,
       repoMode: project ? 'manual' : 'none',
+      pack: null,
+      dependsOn: [],
       repos: project ? [{ name: project, projectId: row.projectId ?? null, role: 'primary', workspaceId, path: row.path, branch: row.branch, links: [], addedBy: { kind: 'person' } }] : [],
       title: row.name, description: `Session \`${row.name}\`${row.branch ? ` on branch \`${row.branch}\`` : ''}.`,
       stageId: input.stageId, priority: 'none', agent: agent?.agent ?? null, position: 0, createdAt: now, updatedAt: now,
