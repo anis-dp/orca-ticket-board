@@ -6,7 +6,7 @@ this fork; nothing goes upstream.
 | Phase | Scope | Status |
 | --- | --- | --- |
 | P0 | Fork setup, replace the installed plugin | ✅ done 2026-12-10 |
-| P1 | One global board, tickets stored as vault notes (`brain/tickets/`) | planned |
+| P1 | One global board, tickets stored as vault notes (`brain/tickets/`) | ✅ done 2026-12-10 |
 | P2 | Repo modes + runtime repos + project labels | planned |
 | P3 | TechLead task packs on the board | planned |
 | P4 | Labels UI + filters + project views | planned |
@@ -57,7 +57,22 @@ Dev loop from here:
 
 ---
 
-## P1. One global board, tickets as vault notes
+## P1. One global board, tickets as vault notes ✅
+
+Built as below, with these specifics:
+
+- `src/worker/vault.ts`: note read/write (line-based frontmatter, unknown keys kept), status-letter
+  renames with the old stem in `aliases:`, `## Outcome`, `tickets/0. tickets - index.md`.
+- Keys: no-project tickets use the board prefix (`NP`); each project folder gets its own prefix
+  (`APP`, `DM` …); the key number is the note's file number.
+- No-project tickets already run in the vault (`agent.launch` in the vault's workspace). Project
+  tickets get a worktree of their Orca project, found by name. The full repo modes are P2.
+- The board's "Default project" preselects the project for new tickets and drives untracked
+  sessions. Settings has the vault path (default `~/Documents/brain`).
+- Watcher on `<vault>/tickets/` so Obsidian edits show on the board.
+- Tests: 10/10 (`orca plugin test .`), `orca plugin check .` ok. Live smoke test against the real
+  vault: board opened, `NP-1` written to `tickets/no-project/`, deleted.
+- Old storage-only tickets are not migrated (there were none to keep).
 
 ### Today
 

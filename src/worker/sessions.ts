@@ -1,11 +1,12 @@
-// The board as a VIEW of the project's Orca sessions: one board per project, opened in one click
-// (the pointer file is hidden inside .git/, never in the working tree), and every worktree of the
-// project shown: ticket sessions as their tickets, the rest as "Untracked sessions".
-import { mkdir, writeFile } from 'node:fs/promises'
+// One global board, opened in one click from the vault (the pointer file is hidden inside the
+// vault's .git/, never in the working tree). Worktrees of the board's default project that no
+// ticket owns show as "Untracked sessions".
+import { mkdir, stat, writeFile } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import type { Board, RunState, Session, Ticket } from '../protocol'
 import { fail, newId, placeInColumn, text } from './store'
-import { AGENTS, isActive, startRun, type Ctx } from './runs'
+import { AGENTS, isActive, startRun, vaultWorkspace, type Ctx } from './runs'
+import { nextKey } from './vault'
 
 type WorkspaceRow = { id: string; kind: string; name: string; projectId?: string | null; path: string; branch: string | null; hostId: string | null; status?: { state: Session['state'] } }
 
@@ -35,39 +36,17 @@ export async function sessionsFor(ctx: Ctx, board: Board, tickets: Ticket[]): Pr
   }
 }
 
-function prefixFrom(name: string, taken: Set<string>): string {
-  const base = (name.replace(/[^A-Za-z0-9]/g, '').replace(/^[0-9]+/, '').toUpperCase() || 'TB').slice(0, 4)
-  let p = base
-  for (let i = 2; taken.has(p); i++) p = `${base}${i}`
-  return p
-}
-
-/** The focused workspace's project, else the first git project. */
-async function focusedProjectId(ctx: Ctx): Promise<string> {
-  const context = await ctx.orca.host.call('workspace.readContext', {}).catch(() => null)
-  if (context?.workspaceId) {
-    const row = (await listWorkspaces(ctx)).find((w) => sameWorkspace(w.id, context.workspaceId!))
-    if (row?.projectId) return row.projectId
-  }
-  const { projects } = await ctx.orca.host.call('project.list', {})
-  return (projects.find((p) => p.kind === 'git' && !p.hidden) ?? fail('Add a git project to Orca first', 'not_found')).id
-}
-
+/** Opens the global board (the oldest board; created on first use) in the vault's workspace. */
 export async function openBoard(ctx: Ctx): Promise<{ boardId: string }> {
-  const projectId = await focusedProjectId(ctx)
-  const project = await projectOf(ctx, projectId)
-  if (project.hostId && project.hostId !== 'local') fail('The board opens for local projects only (v1)', 'conflict')
-  const boards = await ctx.store.boards()
-  const board = boards.find((b) => b.projectId === projectId) ?? (await ctx.store.createBoard(project.name, prefixFrom(project.name, new Set(boards.map((b) => b.keyPrefix))), AGENTS[0]))
-  if (!board.projectId) await ctx.store.editBoard(board.id, (b) => void (b.projectId = projectId))
-  // Hidden pointer file: inside .git/, so it is never committed and never shows in the tree.
-  const dir = join(project.path, '.git', 'ticket-board')
-  const file = join(dir, `${project.name.replace(/[^\w.-]+/g, '-')}.board`)
+  const board = (await ctx.store.boards())[0] ?? (await ctx.store.createBoard('Tickets', 'NP', AGENTS[0]))
+  const workspaceId = await vaultWorkspace(ctx, board)
+  // Hidden pointer file: inside the vault's .git/ when it is a Git repo, else a dot folder Obsidian ignores.
+  const isGit = await stat(join(board.vaultPath, '.git')).then((s) => s.isDirectory(), () => false)
+  const dir = join(board.vaultPath, isGit ? '.git' : '', isGit ? 'ticket-board' : '.ticket-board')
+  const file = join(dir, 'global.board')
   await mkdir(dir, { recursive: true })
   await writeFile(file, JSON.stringify({ board: board.id }) + '\n')
-  const main = (await listWorkspaces(ctx)).find((w) => w.projectId === projectId && w.path === project.path)
-  if (!main) fail(`No Orca workspace for ${project.name}'s main checkout`, 'not_found')
-  await ctx.orca.host.call('editor.open', { workspaceId: main.id, path: relative(project.path, file) })
+  await ctx.orca.host.call('editor.open', { workspaceId, path: relative(board.vaultPath, file) })
   return { boardId: board.id }
 }
 
@@ -79,12 +58,13 @@ export async function adoptSession(ctx: Ctx, input: { boardId: string; workspace
   const row = (await listWorkspaces(ctx)).find((w) => w.id === workspaceId) ?? fail('That session is gone', 'not_found')
   const agents = await ctx.orca.host.call('agents.list', { workspaceId }).catch(() => ({ agents: [] as { terminalId: string | null; agent: string | null }[] }))
   const agent = agents.agents.find((a) => a.terminalId)
+  const project = row.projectId ? (await projectOf(ctx, row.projectId)).name : null
   const t = await ctx.store.editBoard(boardId, (board, tickets) => {
     if (!board.stages.some((s) => s.id === input.stageId)) fail(`No stage ${input.stageId}`)
     if (tickets.some((x) => x.run && sameWorkspace(x.run.workspaceId, workspaceId))) fail('That session already has a ticket', 'conflict')
     const now = Date.now()
     const ticket: Ticket = {
-      id: newId('t_'), boardId, key: `${board.keyPrefix}-${board.nextNumber++}`,
+      id: newId('t_'), boardId, key: nextKey(board, tickets, project), project, notePath: null,
       title: row.name, description: `Session \`${row.name}\`${row.branch ? ` on branch \`${row.branch}\`` : ''}.`,
       stageId: input.stageId, priority: 'none', agent: agent?.agent ?? null, position: 0, createdAt: now, updatedAt: now,
       run: { agent: agent?.agent ?? board.defaultAgent, workspaceId, terminalId: agent?.terminalId ?? null, state: RUN_FROM[row.status?.state ?? 'inactive'], startedAt: now, stateAt: now, endedAt: null },

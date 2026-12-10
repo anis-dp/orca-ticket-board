@@ -374,6 +374,7 @@ function renderCard(t: Ticket, stageIndex: number) {
     h(
       'span',
       { class: 'card-meta' },
+      t.project ? h('span', { class: 'project-chip', title: `Orca project ${t.project}` }, t.project) : null,
       t.run || t.agent ? h('span', { class: 'agent-badge' }, agentOf(t)) : null,
       t.tasks.length ? h('span', { class: `tasks${done === t.tasks.length ? ' all' : ''}`, title: 'Tasks done' }, `☑ ${done}/${t.tasks.length}`) : null,
       t.comments.length ? h('span', { class: 'muted', title: 'Comments' }, `💬 ${t.comments.length}`) : null
@@ -656,15 +657,21 @@ function renderSide(t: Ticket): Child[] {
       h('div', { class: 'row' }, h('strong', {}, 'Agent run'), h('span', { class: 'grow' }), run ? runMark(t) : null),
       run
         ? h('div', {}, h('div', {}, `${run.agent} · ${RUN_LABEL[run.state]}`), h('small', { class: 'muted' }, `started ${ago(run.startedAt)} · updated ${ago(run.stateAt)}`), run.error ? h('p', { class: 'note warn' }, run.error) : null, t.tasks.length ? h('small', { class: 'muted block' }, `Plan ${doneTasks}/${t.tasks.length}`) : null, openQs ? h('small', { class: 'block q-hint' }, `❓ ${openQs} question${openQs > 1 ? 's' : ''} waiting in the thread`) : null)
-        : h('small', { class: 'muted' }, s.board.projectId ? 'Not started. Moving the ticket into an ⚡ stage starts it.' : 'Pick an Orca project in board settings first.'),
+        : h('small', { class: 'muted' }, `Not started. Moving the ticket into an ⚡ stage starts it ${t.project ? `in a new worktree of ${t.project}` : 'in the vault'}.`),
       h(
         'div',
         { class: 'row' },
         run ? h('button', { class: 'small', onclick: () => void req('run.open', { ticketId: t.id }) }, 'Open terminal') : null,
-        h('button', { class: 'small', disabled: !s.board.projectId, onclick: () => void req('run.start', { ticketId: t.id }).then(patchTicket) }, run ? 'Restart agent' : 'Start agent')
+        h('button', { class: 'small', onclick: () => void req('run.start', { ticketId: t.id }).then(patchTicket) }, run ? 'Restart agent' : 'Start agent')
       )
     ),
-    h('div', { class: 'meta muted small' }, `Created ${ago(t.createdAt)} · updated ${ago(t.updatedAt)}`),
+    h(
+      'div',
+      { class: 'meta muted small' },
+      h('div', {}, `Project: ${t.project ?? 'none (runs in the vault)'}`),
+      t.notePath ? h('div', { class: 'row' }, h('span', { class: 'mono grow', title: t.notePath }, t.notePath.split('/').pop()!), h('button', { class: 'small', onclick: () => void req('note.open', { ticketId: t.id }) }, 'Open note')) : null,
+      h('div', {}, `Created ${ago(t.createdAt)} · updated ${ago(t.updatedAt)}`)
+    ),
     h(
       'button',
       {
@@ -752,7 +759,17 @@ function openCreateDialog() {
   if (!snap) return
   const s = snap
   const first = s.board.stages.find((st) => !st.triggersAgent && !st.isDone && !st.isReview) ?? s.board.stages[0]
-  const v = { stageId: first?.id ?? '', priority: 'none' as Priority, agent: '' }
+  const v = { stageId: first?.id ?? '', priority: 'none' as Priority, agent: '', project: '' }
+  const project = h('select', {}, h('option', { value: '' }, 'No project (runs in the vault)'))
+  project.onchange = () => (v.project = project.value)
+  void req('projects.list').then(({ projects }: { projects: { id: string; name: string; path: string }[] }) => {
+    const fallback = projects.find((p) => p.id === s.board.projectId)?.name ?? ''
+    v.project = fallback
+    project.replaceChildren(
+      h('option', { value: '', selected: !fallback }, 'No project (runs in the vault)'),
+      ...projects.map((p) => h('option', { value: p.name, selected: p.name === fallback, title: p.path }, p.name))
+    )
+  }, () => {})
   const title = h('input', { required: true, maxlength: 200, autocomplete: 'off' })
   const desc = h('textarea', { rows: 6, placeholder: 'Markdown. What should the agent do? How do we know it is done?' })
   const { submit } = dialog(
@@ -760,6 +777,7 @@ function openCreateDialog() {
     [
       h('label', { class: 'field' }, h('span', {}, 'Title'), title),
       h('label', { class: 'field' }, h('span', {}, 'Description'), desc),
+      h('label', { class: 'field' }, h('span', {}, 'Project'), project, h('small', { class: 'muted' }, 'The note goes to tickets/<project>/ in the vault. With a project the agent works in a new worktree of it.')),
       h(
         'div',
         { class: 'row three' },
@@ -769,7 +787,7 @@ function openCreateDialog() {
       )
     ],
     async () => {
-      const t: Ticket = await req('ticket.create', { boardId: s.board.id, title: title.value.trim(), description: desc.value, stageId: v.stageId, priority: v.priority, agent: v.agent || null })
+      const t: Ticket = await req('ticket.create', { boardId: s.board.id, title: title.value.trim(), description: desc.value, stageId: v.stageId, priority: v.priority, agent: v.agent || null, project: v.project || null })
       setSnap({ ...snap!, tickets: [...snap!.tickets.filter((x) => x.id !== t.id), t] })
     }
   )
@@ -781,13 +799,14 @@ function openSettings() {
   if (!snap) return
   const b: Board = snap.board
   const name = h('input', { value: b.name, required: true, maxlength: 80 })
+  const vault = h('input', { value: b.vaultPath, required: true, maxlength: 1000, class: 'mono' })
   const project = h('select', {}, h('option', { value: b.projectId ?? '', selected: true }, b.projectId ? 'Loading projects…' : 'Loading…'))
   const agent = h('select', {}, ...[...new Set([b.defaultAgent, ...snap.agents])].map((a) => h('option', { value: a, selected: a === b.defaultAgent }, a)))
   const stageInputs = b.stages.map((st) => h('input', { value: st.name, required: true, maxlength: 40, 'aria-label': `Stage name (${st.name})` }))
   void req('projects.list').then(
     ({ projects }: { projects: { id: string; name: string; path: string }[] }) => {
       project.replaceChildren(
-        h('option', { value: '', selected: !b.projectId, disabled: true }, projects.length ? 'Pick a project…' : 'No Orca projects found'),
+        h('option', { value: '', selected: !b.projectId }, projects.length ? 'None' : 'No Orca Git projects found'),
         ...projects.map((p) => h('option', { value: p.id, selected: p.id === b.projectId, title: p.path }, `${p.name}  ·  ${p.path}`))
       )
     },
@@ -797,7 +816,8 @@ function openSettings() {
     'Board settings',
     [
       h('label', { class: 'field' }, h('span', {}, 'Name'), name),
-      h('label', { class: 'field' }, h('span', {}, 'Orca project'), project, h('small', { class: 'muted' }, 'Agent worktrees are created in this Git project. Required before agents can start.')),
+      h('label', { class: 'field' }, h('span', {}, 'Vault'), vault, h('small', { class: 'muted' }, 'Tickets are notes in tickets/<project>/ of this folder. No-project tickets run here.')),
+      h('label', { class: 'field' }, h('span', {}, 'Default project'), project, h('small', { class: 'muted' }, 'Preselected for new tickets. Its worktrees without a ticket show as untracked sessions.')),
       h('label', { class: 'field' }, h('span', {}, 'Default agent'), agent),
       h(
         'fieldset',
@@ -809,7 +829,7 @@ function openSettings() {
     async () => {
       const s: BoardSnapshot = await req('board.update', {
         boardId: b.id,
-        patch: { name: name.value.trim(), projectId: project.value || null, defaultAgent: agent.value, stages: b.stages.map((st, i) => ({ ...st, name: stageInputs[i].value.trim() || st.name })) }
+        patch: { name: name.value.trim(), vaultPath: vault.value.trim(), projectId: project.value || null, defaultAgent: agent.value, stages: b.stages.map((st, i) => ({ ...st, name: stageInputs[i].value.trim() || st.name })) }
       })
       setSnap(s, true)
     }

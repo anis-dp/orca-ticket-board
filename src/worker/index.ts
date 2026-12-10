@@ -1,16 +1,22 @@
 // The Ticket Board worker: boards and tickets for the editor and panel, agent runs, the MCP server.
 // Its status bar item keeps it running while the plugin is enabled (the MCP server needs that).
+import { watch, type FSWatcher } from 'node:fs'
+import { mkdir } from 'node:fs/promises'
 import type { Server } from 'node:http'
+import { isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { MCP_PORT, type Board, type BoardSnapshot, type Overview, type Priority, type Stage, type Ticket } from '../protocol'
 import { createStore, fail, newId, placeInColumn, text } from './store'
-import { AGENTS, isActive, listProjects, onAgentStatus, onWorkspaceRemoved, openRun, startRun, typeToAgent, type Ctx } from './runs'
+import { AGENTS, isActive, listProjects, onAgentStatus, onWorkspaceRemoved, openRun, resolveTarget, startRun, typeToAgent, vaultWorkspace, type Ctx } from './runs'
 import { startMcpServer } from './mcp'
 import { adoptSession, openBoard, sessionsFor } from './sessions'
+import { nextKey, TICKETS_DIR } from './vault'
 
 const PRIORITIES: Priority[] = ['none', 'low', 'medium', 'high', 'urgent']
 const STATUS_ITEM = 'agents'
 let server: Server | null = null
+/** Watches each board's `<vault>/tickets/` so notes edited in Obsidian show on the board. */
+const watchers = new Map<string, { path: string; watcher: FSWatcher }>()
 
 const agentId = (v: unknown) => text(v, 'agent', 40)
 const priority = (v: unknown): Priority => (PRIORITIES.includes(v as Priority) ? (v as Priority) : fail(`priority must be one of ${PRIORITIES.join(', ')}`))
@@ -71,8 +77,32 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
   const { store } = ctx
 
+  async function ensureWatch(board: Board) {
+    const path = join(board.vaultPath, TICKETS_DIR)
+    if (watchers.get(board.id)?.path === path) return
+    watchers.get(board.id)?.watcher.close()
+    watchers.delete(board.id)
+    try {
+      await mkdir(path, { recursive: true })
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const watcher = watch(path, { recursive: true }, () => {
+        if (timer) clearTimeout(timer)
+        timer = setTimeout(() => {
+          orca.panels.post('board.changed', { boardId: board.id })
+          refreshOverview().catch(() => {})
+        }, 300)
+      })
+      watcher.on('error', (e) => orca.log(`watch ${path} failed: ${e}`))
+      watcher.unref() // never keeps the worker (or a test run) alive on its own
+      watchers.set(board.id, { path, watcher })
+    } catch (e) {
+      orca.log(`cannot watch ${path}: ${e}`)
+    }
+  }
+
   const snapshot = async (boardId: string): Promise<BoardSnapshot> => {
     const { board, tickets } = await store.load(boardId)
+    await ensureWatch(board)
     return { board, tickets, sessions: await sessionsFor(ctx, board, tickets), agents: AGENTS }
   }
   const byId = (ticketId: unknown) => {
@@ -94,6 +124,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     await store.editBoard(id, (board, tickets) => {
       if (patch.name !== undefined) board.name = text(patch.name, 'name', 80)
       if (patch.projectId !== undefined) board.projectId = patch.projectId === null ? null : text(patch.projectId, 'projectId', 200)
+      if (patch.vaultPath !== undefined) {
+        const path = text(patch.vaultPath, 'vaultPath', 1000)
+        if (!isAbsolute(path)) fail('vaultPath must be an absolute path')
+        board.vaultPath = path
+      }
       if (patch.defaultAgent !== undefined) board.defaultAgent = agentId(patch.defaultAgent)
       if (patch.stages !== undefined) {
         board.stages = stagesFrom(patch.stages)
@@ -112,6 +147,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('ticket.create', async (input) => {
     const title = text(input.title, 'title', 300)
     const description = text(input.description, 'description', 50000, true)
+    const project = input.project ? text(input.project, 'project', 200) : null
     return store.editBoard(text(input.boardId, 'boardId', 40), (board, tickets) => {
       const stageId = input.stageId ?? board.stages[0].id
       if (!board.stages.some((s) => s.id === stageId)) fail(`No stage ${stageId}`)
@@ -119,7 +155,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       const t: Ticket = {
         id: newId('t_'),
         boardId: board.id,
-        key: `${board.keyPrefix}-${board.nextNumber++}`,
+        key: nextKey(board, tickets, project),
+        project,
+        notePath: null,
         title,
         description,
         stageId,
@@ -151,10 +189,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
 
   orca.panels.handle('ticket.move', async ({ ticketId, stageId, position }) => {
-    const start = await store.editTicket(byId(ticketId), (t, board, tickets) => {
+    const start = await store.editTicket(byId(ticketId), async (t, board, tickets) => {
       const stage = board.stages.find((s) => s.id === stageId) ?? fail(`No stage ${stageId}`)
       const entering = !!stage.triggersAgent && t.stageId !== stage.id && !isActive(t.run)
-      if (entering && !board.projectId) fail(`Pick a project for board "${board.name}" before moving tickets to ${stage.name}`, 'conflict')
+      if (entering) await resolveTarget(ctx, board, t) // refuses the move when the agent has nowhere to run
       t.stageId = stage.id
       placeInColumn(tickets, t, typeof position === 'number' ? position : undefined)
       return { ticket: t, entering }
@@ -200,6 +238,18 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('run.start', ({ ticketId }) => startRun(ctx, text(ticketId, 'ticketId', 40)))
 
+  orca.panels.handle('note.open', async ({ ticketId }) => {
+    const match = byId(ticketId)
+    for (const { board, tickets } of await store.all()) {
+      const t = tickets.find(match)
+      if (!t) continue
+      if (!t.notePath) fail(`${t.key} has no note yet`, 'conflict')
+      await orca.host.call('editor.open', { workspaceId: await vaultWorkspace(ctx, board), path: t.notePath })
+      return { ok: true as const }
+    }
+    fail('No such ticket', 'not_found')
+  })
+
   orca.panels.handle('run.open', async ({ ticketId }) => {
     const match = byId(ticketId)
     for (const { tickets } of await store.all()) {
@@ -242,6 +292,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 }
 
 export function deactivate(): Promise<void> {
+  for (const { watcher } of watchers.values()) watcher.close()
+  watchers.clear()
   return new Promise((resolve) => {
     if (!server) return resolve()
     server.close(() => resolve())

@@ -1,5 +1,6 @@
 // A ticket's agent run: start it in a fresh worktree, follow Orca's agent status, and type a
 // person's comments and answers into its terminal.
+import { join } from 'node:path'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import type { AgentRun, Board, Comment, RunState, Ticket } from '../protocol'
 import { fail, newId, placeInColumn, type Store } from './store'
@@ -41,7 +42,7 @@ function fit(text: string, max: number, key: string): string {
   return text.slice(0, max - note.length) + note
 }
 
-export function buildPrompt(ticket: Ticket): string {
+export function buildPrompt(ticket: Ticket, vaultPath?: string): string {
   const k = ticket.key
   const comments = ticket.comments
     .map((c) => `- ${c.author.kind === 'agent' ? `agent (${c.author.agent})` : c.author.kind}: ${c.markdown}`)
@@ -54,38 +55,63 @@ export function buildPrompt(ticket: Ticket): string {
     '2. Use post_comment for notable progress or findings.',
     '3. When you need a decision from a person, call ask_question, then STOP and wait: the answer will be typed here as a new message.',
     '4. When the work is finished, call complete_ticket with a short summary of what you changed.',
-    'Use get_ticket to re-read the ticket at any time.'
+    'Use get_ticket to re-read the ticket at any time.',
+    ...(vaultPath && ticket.notePath ? [`The ticket is the vault note ${join(vaultPath, ticket.notePath)}; the board writes it, do not edit it.`] : []),
+    ...(vaultPath && !ticket.project
+      ? ['You are in the vault. Write findings as new notes following its AGENTS.md. Do not edit index notes (0. … - index); other agents write here too.']
+      : [])
   ].join('\n')
   const body = [ticket.description || '(no description)', ...(comments ? ['', 'Comments so far:', comments] : [])].join('\n')
   // Instructions always survive; a long description/comment list is cut and get_ticket has the rest.
   return [fit(head, 300, k), '', fit(body, TEXT_MAX - Math.min(head.length, 300) - tail.length - 3, k), tail].join('\n')
 }
 
-/** Start the ticket's agent unless one is running. Throws when the board has no project. */
+/** Where a ticket's agent runs: a new worktree of its Orca project, or the vault's own workspace for no-project tickets. */
+export type Target = { kind: 'worktree'; projectId: string } | { kind: 'vault'; workspaceId: string }
+
+export async function resolveTarget(ctx: Ctx, board: Board, t: Ticket): Promise<Target> {
+  if (t.project) {
+    const { projects } = await ctx.orca.host.call('project.list', {})
+    const p = projects.find((x) => x.kind === 'git' && x.name === t.project && (!x.hostId || x.hostId === 'local')) ?? projects.find((x) => x.kind === 'git' && x.name === t.project)
+    return p ? { kind: 'worktree', projectId: p.id } : fail(`Orca has no Git project named "${t.project}". Add it with: orca repo add --path <repo>`, 'conflict')
+  }
+  return { kind: 'vault', workspaceId: await vaultWorkspace(ctx, board) }
+}
+
+/** The Orca workspace whose path is the vault (its main checkout). */
+export async function vaultWorkspace(ctx: Ctx, board: Board): Promise<string> {
+  const { workspaces } = await ctx.orca.host.call('workspace.list', {})
+  const norm = (p: string) => p.replace(/\/+$/, '')
+  const w = workspaces.find((x) => norm(x.path) === norm(board.vaultPath))
+  return w ? w.id : fail(`No Orca workspace for the vault ${board.vaultPath}. Add it with: orca repo add --path ${board.vaultPath}`, 'conflict')
+}
+
+/** Start the ticket's agent unless one is running. Throws when it has nowhere to run (resolveTarget). */
 export async function startRun(ctx: Ctx, ticketId: string): Promise<Ticket> {
   // Claim the run under the lock (state starting, no workspace yet) so a second start is a no-op,
   // then create the workspace outside it: worktree setup can take a while.
   const claim = await ctx.store.editTicket(
     (t) => t.id === ticketId,
-    (t, board) => {
+    async (t, board) => {
       if (isActive(t.run)) return null
-      if (!board.projectId) fail(`Pick a project for board "${board.name}" before starting an agent`, 'conflict')
+      const target = await resolveTarget(ctx, board, t)
       const agent = t.agent ?? board.defaultAgent
       const now = Date.now()
       // A finished run whose worktree still exists: rerun there instead of making a new worktree.
       const reuse = t.run && !t.run.endedAt && t.run.workspaceId ? t.run.workspaceId : null
       t.run = { agent, workspaceId: reuse ?? '', terminalId: null, state: 'starting', startedAt: now, stateAt: now, endedAt: null }
-      return { projectId: board.projectId, agent, reuse, name: `${t.key.toLowerCase()}-${slug(t.title)}`.replace(/-$/, ''), prompt: buildPrompt(t) }
+      return { target, agent, reuse, name: `${t.key.toLowerCase()}-${slug(t.title)}`.replace(/-$/, ''), prompt: buildPrompt(t, board.vaultPath) }
     }
   )
   if (!claim) return ticketById(ctx, ticketId)
   let created: { workspaceId: string; terminalId?: string } | null = null
   let error = ''
   try {
-    const { reuse, ...create } = claim
-    created = reuse
-      ? { workspaceId: reuse, ...(await ctx.orca.host.call('agent.launch', { workspaceId: reuse, agent: claim.agent, prompt: claim.prompt })) }
-      : await ctx.orca.host.call('workspace.create', create)
+    const { reuse, target, agent, name, prompt } = claim
+    const launchIn = reuse ?? (target.kind === 'vault' ? target.workspaceId : null)
+    created = launchIn
+      ? { workspaceId: launchIn, ...(await ctx.orca.host.call('agent.launch', { workspaceId: launchIn, agent, prompt })) }
+      : await ctx.orca.host.call('workspace.create', { projectId: (target as { projectId: string }).projectId, name, agent, prompt })
   } catch (e) {
     error = e instanceof Error ? e.message : String(e)
   }
@@ -97,7 +123,8 @@ export async function startRun(ctx: Ctx, ticketId: string): Promise<Ticket> {
       if (created) {
         t.run.workspaceId = created.workspaceId
         t.run.terminalId = created.terminalId ?? null
-        t.comments.push(systemComment(`${claim.reuse ? 'Restarted' : 'Started'} ${claim.agent} in workspace \`${claim.name}\`.`))
+        const where = claim.target.kind === 'vault' && !claim.reuse ? 'the vault' : `workspace \`${claim.name}\``
+        t.comments.push(systemComment(`${claim.reuse ? 'Restarted' : 'Started'} ${claim.agent} in ${where}.`))
       } else {
         t.run.state = 'error'
         t.run.error = error

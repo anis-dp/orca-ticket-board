@@ -1,8 +1,10 @@
-// Boards and tickets in orca.storage: `board:<id>` → Board, `tickets:<boardId>` → Ticket[].
+// Boards in orca.storage (`board:<id>`); tickets are vault notes (definition, src/worker/vault.ts)
+// merged by key with runtime state in orca.storage (`tickets:<boardId>` → Ticket[]).
 // Every write goes through one promise chain, so UI requests, MCP calls and agent events never
 // interleave a read-modify-write and lose an update.
 import type { JsonValue } from 'orca/worker'
 import type { Board, Stage, Ticket } from '../protocol'
+import { defaultVaultPath, deleteNote, readNotes, writeIndex, writeNote, type NoteDef } from './vault'
 
 type Storage = {
   get(key: string): Promise<JsonValue | null>
@@ -59,10 +61,44 @@ export function createStore(storage: Storage, onChange: (boardId: string, ticket
     return run
   }
 
-  const board = async (id: string) => (await storage.get(`board:${id}`)) as unknown as Board | null
-  const tickets = async (id: string) => ((await storage.get(`tickets:${id}`)) ?? []) as unknown as Ticket[]
+  const board = async (id: string) => {
+    const b = (await storage.get(`board:${id}`)) as unknown as Board | null
+    // Boards saved before tickets moved to the vault.
+    if (b) {
+      b.vaultPath ??= defaultVaultPath()
+      b.prefixes ??= {}
+    }
+    return b
+  }
+  const runtime = async (id: string) => ((await storage.get(`tickets:${id}`)) ?? []) as unknown as Ticket[]
   // JSON round trip drops undefined fields, which storage would refuse.
   const save = (key: string, value: unknown) => storage.set(key, JSON.parse(JSON.stringify(value)))
+
+  /** The board's tickets: one per vault note, its runtime state found by key. Runtime without a note is dropped. */
+  async function tickets(b: Board): Promise<Ticket[]> {
+    const byKey = new Map((await runtime(b.id)).map((t) => [t.key, t]))
+    const fresh: Ticket[] = []
+    const out = (await readNotes(b)).map((n: NoteDef) => {
+      const { createdAt, ...def } = n
+      const known = byKey.get(n.key)
+      const t: Ticket = known
+        ? { ...known, ...def }
+        : { id: newId('t_'), boardId: b.id, position: 0, createdAt, updatedAt: createdAt, run: null, comments: [], tasks: [], questions: [], ...def }
+      if (!known) fresh.push(t)
+      return t
+    })
+    for (const t of fresh) placeInColumn(out, t) // notes made outside the board go to the end of their column
+    return out
+  }
+
+  /** Writes changed notes (create/update/rename), removes notes of deleted tickets, then the index and storage. */
+  async function persist(b: Board, ts: Ticket[], before: Ticket[]) {
+    for (const t of ts) await writeNote(b, t)
+    for (const t of before) if (!ts.some((x) => x.id === t.id)) await deleteNote(b, t)
+    await writeIndex(b, ts)
+    await save(`board:${b.id}`, b)
+    await save(`tickets:${b.id}`, ts)
+  }
 
   async function boards(): Promise<Board[]> {
     const ids = (await storage.keys()).filter((k) => k.startsWith('board:')).map((k) => k.slice(6))
@@ -71,22 +107,22 @@ export function createStore(storage: Storage, onChange: (boardId: string, ticket
   }
 
   async function all(): Promise<{ board: Board; tickets: Ticket[] }[]> {
-    return Promise.all((await boards()).map(async (b) => ({ board: b, tickets: await tickets(b.id) })))
+    return Promise.all((await boards()).map(async (b) => ({ board: b, tickets: await tickets(b) })))
   }
 
   async function load(boardId: string) {
     const b = await board(boardId)
     if (!b) fail(`No board ${boardId}`, 'not_found')
-    return { board: b, tickets: await tickets(boardId) }
+    return { board: b, tickets: await tickets(b) }
   }
 
   /** Serialized edit of one board and its tickets: `fn` mutates them in place; both are saved. */
   function editBoard<T>(boardId: string, fn: (board: Board, tickets: Ticket[]) => T | Promise<T>): Promise<T> {
     return serial(async () => {
       const { board: b, tickets: ts } = await load(boardId)
+      const before = [...ts]
       const result = await fn(b, ts)
-      await save(`board:${b.id}`, b)
-      await save(`tickets:${b.id}`, ts)
+      await persist(b, ts, before)
       onChange(b.id)
       return result
     })
@@ -102,10 +138,10 @@ export function createStore(storage: Storage, onChange: (boardId: string, ticket
       for (const { board: b, tickets: ts } of await all()) {
         const t = ts.find(match)
         if (!t) continue
+        const before = [...ts]
         const result = await fn(t, b, ts)
         t.updatedAt = Date.now()
-        await save(`board:${b.id}`, b)
-        await save(`tickets:${b.id}`, ts)
+        await persist(b, ts, before)
         onChange(b.id, ts.includes(t) ? t : undefined)
         return result
       }
@@ -122,6 +158,8 @@ export function createStore(storage: Storage, onChange: (boardId: string, ticket
         keyPrefix,
         nextNumber: 1,
         projectId: null,
+        vaultPath: defaultVaultPath(),
+        prefixes: {},
         defaultAgent,
         stages: defaultStages(),
         createdAt: Date.now()

@@ -19,10 +19,14 @@ export interface Stage {
 export interface Board {
   id: string // 'b_' + random
   name: string
-  keyPrefix: string // 'TB' → tickets TB-1, TB-2 …
-  nextNumber: number
-  /** Orca project (git repo) agent worktrees are created in. null until the person picks one. */
+  keyPrefix: string // no-project tickets: NP-1, NP-2 …; project tickets use prefixes[folder]
+  nextNumber: number // unused since tickets moved to vault notes (numbers come from the notes)
+  /** Default Orca project (git repo) for new tickets, and whose worktrees show as untracked sessions. */
   projectId: string | null
+  /** The vault (absolute path) whose `tickets/<project>/` notes hold this board's tickets. */
+  vaultPath: string
+  /** Key prefix per project folder ('data-manager' → 'DM'). No-project tickets use keyPrefix. */
+  prefixes: Record<string, string>
   defaultAgent: AgentKind
   stages: Stage[] // ordered columns
   createdAt: number
@@ -73,10 +77,16 @@ export interface Question {
   askedAt: number
 }
 
+// A ticket's definition lives in its vault note (`notePath`): key, title, description, stageId, priority,
+// agent, project, summary. Everything else is runtime state in plugin storage (src/worker/vault.ts).
 export interface Ticket {
   id: string // 't_' + random
   boardId: string
   key: string // 'TB-12'
+  /** Orca project (repo) name; null = no project (the agent runs in the vault). */
+  project: string | null
+  /** Note path relative to board.vaultPath; null until first written. */
+  notePath: string | null
   title: string
   description: string // markdown
   stageId: string
@@ -123,8 +133,8 @@ export interface Overview {
 }
 
 // ── the board file ─────────────────────────────────────────────────────────────
-// A `*.board` file holds ONLY a pointer: {"board":"b_xxx"}. Data lives in the worker's storage
-// (local per machine, v1). An empty/new file → editor calls board.create, then writes the id in.
+// A `*.board` file holds ONLY a pointer: {"board":"b_xxx"}. Ticket definitions live in vault notes,
+// runtime in the worker's storage. An empty/new file → editor calls board.create, then writes the id in.
 
 export interface BoardFile {
   board: string | null
@@ -137,14 +147,14 @@ declare module 'orca' {
     'board.create': { input: { name: string; keyPrefix: string }; output: BoardSnapshot }
     'board.get': { input: { boardId: string }; output: BoardSnapshot }
     'board.update': {
-      input: { boardId: string; patch: Partial<Pick<Board, 'name' | 'projectId' | 'defaultAgent' | 'stages'>> }
+      input: { boardId: string; patch: Partial<Pick<Board, 'name' | 'projectId' | 'vaultPath' | 'defaultAgent' | 'stages'>> }
       output: BoardSnapshot
     }
     /** Orca projects (git repos) to pick from for board.projectId. */
     'projects.list': { output: { projects: { id: string; name: string; path: string }[] } }
 
     'ticket.create': {
-      input: { boardId: string; title: string; description?: string; stageId?: string; priority?: Priority; agent?: AgentKind | null }
+      input: { boardId: string; title: string; description?: string; stageId?: string; priority?: Priority; agent?: AgentKind | null; project?: string | null }
       output: Ticket
     }
     'ticket.update': {
@@ -159,11 +169,13 @@ declare module 'orca' {
     'question.answer': { input: { ticketId: string; questionId: string; choice?: string; text?: string }; output: Ticket }
     /** Start / restart the agent by hand (same as moving into the trigger stage). */
     'run.start': { input: { ticketId: string }; output: Ticket }
+    /** Open the ticket's vault note in Orca. */
+    'note.open': { input: { ticketId: string }; output: { ok: true } }
     /** Show the run's workspace + terminal in Orca. */
     'run.open': { input: { ticketId: string }; output: { ok: true } }
 
     'overview.get': { output: Overview }
-    /** Open (creating if needed) the focused project's board in a full-width tab. */
+    /** Open (creating if needed) the global board in a full-width tab. */
     'board.open': { output: { boardId: string } }
     /** Turn an untracked session into a ticket in `stageId`, linked to its worktree. */
     'session.adopt': { input: { boardId: string; workspaceId: string; stageId: string }; output: Ticket }

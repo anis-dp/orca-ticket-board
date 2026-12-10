@@ -97,6 +97,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--ring); outl
 .p-high { background: #e8833a; }
 .p-urgent { background: var(--danger); box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger) 30%, transparent); }
 .agent-badge { font-size: 11px; padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--primary) 14%, var(--bg)); color: color-mix(in srgb, var(--primary) 70%, var(--fg)); }
+.project-chip { font-size: 11px; padding: 0 6px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted-fg); }
 .tasks { color: var(--muted-fg); }
 .tasks.all { color: var(--ok); }
 .run-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
