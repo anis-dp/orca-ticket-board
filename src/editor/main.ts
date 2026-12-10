@@ -1,6 +1,6 @@
 // The board editor for *.board files. The file only points at a board ({"board":"b_…"}); the
 // board itself lives in the worker, reached through orca.plugin.request (see src/protocol.ts).
-import { LABEL_COLORS, type AgentKind, type Board, type BoardFile, type BoardLabel, type BoardSnapshot, type LabelColor, type Priority, type Question, type RepoLinkKind, type RunState, type Stage, type Ticket } from '../protocol'
+import { LABEL_COLORS, type AgentKind, type ApprovalMode, type Board, type BoardFile, type BoardLabel, type BoardSnapshot, type LabelColor, type Priority, type Question, type RepoLinkKind, type RunState, type Stage, type Ticket } from '../protocol'
 import { renderMarkdown } from './markdown'
 
 // ── tiny DOM helpers (text children are text nodes: never parsed as HTML) ──────────────────
@@ -105,8 +105,9 @@ const byStage = (stageId: string) => snap!.tickets.filter((t) => t.stageId === s
 // ── filters (per viewer, per board, in localStorage) ──────────────────────────────────────
 const ALL = ''
 const NONE = '\u0000none'
-type Filters = { project: string; label: string; initiative: string }
-let filters: Filters = { project: ALL, label: ALL, initiative: ALL }
+type Filters = { project: string; label: string; initiative: string; approval: string }
+let filters: Filters = { project: ALL, label: ALL, initiative: ALL, approval: ALL }
+const approvalOf = (t: Ticket): ApprovalMode => t.approval ?? snap!.board.defaultApproval
 const filterKey = () => `ticket-board.filters.${snap?.board.id}`
 function loadFilters() {
   try {
@@ -129,10 +130,11 @@ function visible(t: Ticket): boolean {
   if (project && !(project === NONE ? ps.length === 0 : ps.includes(project))) return false
   if (label && !(label === NONE ? t.labels.length === 0 : t.labels.includes(label))) return false
   if (initiative && !(initiative === NONE ? !t.pack : t.pack?.initiative === initiative)) return false
+  if (filters.approval && approvalOf(t) !== filters.approval) return false
   return true
 }
 const shown = (stageId: string) => byStage(stageId).filter(visible)
-const filtering = () => !!(filters.project || filters.label || filters.initiative)
+const filtering = () => !!(filters.project || filters.label || filters.initiative || filters.approval)
 
 /** Dependencies not Done yet (same rule as the worker's deps.ts). */
 function waitingOn(t: Ticket): string[] {
@@ -281,8 +283,13 @@ function renderFilters() {
     pick('project', 'Project', projects, 'No project'),
     pick('label', 'Label', labels, 'No label'),
     pick('initiative', 'Initiative', initiatives, 'Not from a pack'),
+    select('Approval', filters.approval, [[ALL, 'All'], ['hitl', '👤 Person approves'], ['auto', '🤖 Automated review']], (v) => {
+      filters = { ...filters, approval: v }
+      saveFilters()
+      renderBoard()
+    }),
     filtering()
-      ? h('button', { class: 'small', onclick: () => ((filters = { project: ALL, label: ALL, initiative: ALL }), saveFilters(), renderBoard()) }, 'Clear filters')
+      ? h('button', { class: 'small', onclick: () => ((filters = { project: ALL, label: ALL, initiative: ALL, approval: ALL }), saveFilters(), renderBoard()) }, 'Clear filters')
       : null
   )
 }
@@ -340,7 +347,8 @@ function renderColumn(stage: Stage, stageIndex: number) {
       h('span', { class: `stage-dot ${stage.isDone ? 'done' : stage.isReview ? 'review' : stage.triggersAgent ? 'agent' : ''}` }),
       h('span', { class: 'col-name' }, stage.name),
       h('span', { class: 'count' }, tickets.length),
-      stage.triggersAgent ? h('span', { class: 'muted small', title: 'Moving a ticket here starts its agent' }, '⚡ starts agent') : null
+      stage.triggersAgent ? h('span', { class: 'muted small', title: 'Moving a ticket here starts its agent' }, '⚡ starts agent') : null,
+      stage.isAutoReview ? h('span', { class: 'muted small', title: 'A reviewer agent checks automated-review tickets here' }, '🤖 reviewer') : null
     ),
     list,
     renderQuickAdd(stage)
@@ -443,6 +451,7 @@ function renderCard(t: Ticket, stageIndex: number) {
       { class: 'card-top' },
       t.priority !== 'none' ? h('span', { class: `prio p-${t.priority}`, title: PRIORITY_LABEL[t.priority], 'aria-label': `${PRIORITY_LABEL[t.priority]} priority` }) : null,
       h('span', { class: 'mono key' }, t.key),
+      h('span', { class: 'small', title: approvalOf(t) === 'auto' ? 'Automated review' : 'A person approves' }, approvalOf(t) === 'auto' ? '🤖' : '👤'),
       h('span', { class: 'grow' }),
       asked ? h('span', { title: 'Open question for you', 'aria-label': 'Open question' }, '❓') : null,
       waitingOn(t).length ? h('span', { class: 'blocked', title: `Blocked by ${waitingOn(t).join(', ')}` }, `🔒 ${waitingOn(t).join(', ')}`) : null,
@@ -811,6 +820,8 @@ function renderSide(t: Ticket): Child[] {
     select('Stage', t.stageId, s.board.stages.map((st) => [st.id, st.name]), (v) => void move(t.id, v, byStage(v).filter((x) => x.id !== t.id).length)),
     select('Priority', t.priority, PRIORITIES.map((p) => [p, PRIORITY_LABEL[p]]), (v) => update({ priority: v as Priority })),
     select('Agent', t.agent ?? '', [['', `Board default (${s.board.defaultAgent})`], ...s.agents.map((a): [string, string] => [a, a])], (v) => update({ agent: v || null })),
+    select('Approval', t.approval ?? '', [['', `Board default (${s.board.defaultApproval === 'auto' ? 'automated' : 'person'})`], ['hitl', '👤 Person approves'], ['auto', '🤖 Automated review']], (v) => void req('ticket.update', { ticketId: t.id, patch: { approval: v || null } }).then(patchTicket)),
+    renderReview(t),
     renderLabelPicker(t),
     h(
       'div',
@@ -861,6 +872,44 @@ function renderSide(t: Ticket): Child[] {
     )
   ]
 }
+
+function renderReview(t: Ticket) {
+  const s = snap!
+  const stage = s.board.stages.find((x) => x.id === t.stageId)
+  const r = t.review
+  const reviewing = t.run?.role === 'review' && !t.run.endedAt && ['starting', 'working', 'blocked', 'waiting'].includes(t.run.state)
+  const status = reviewing
+    ? `🤖 AI review round ${r.round} running`
+    : r.verdict === 'approved'
+      ? `✓ Approved by ${r.approvedBy?.kind === 'agent' ? r.approvedBy.agent : 'a person'}`
+      : r.verdict === 'changes_requested'
+        ? `↺ Changes requested${r.round ? ` (round ${r.round})` : ''}`
+        : approvalOf(t) === 'auto'
+          ? `🤖 Automated review, up to ${s.board.reviewer.maxRounds} rounds`
+          : '👤 A person approves in Review'
+  const ask = h('textarea', { rows: 3, placeholder: 'What should change? The agent gets this and restarts in its worktree.', 'data-keep': `changes-${t.id}` })
+  const canDecide = !!stage?.isReview && !isRunning(t)
+  return h(
+    'div',
+    { class: 'run-box' },
+    h('div', { class: 'row' }, h('strong', {}, 'Review'), h('span', { class: 'grow' }), h('small', { class: 'muted' }, status)),
+    r.findings ? h('small', { class: 'muted block' }, r.findings.length > 300 ? `${r.findings.slice(0, 300)}…` : r.findings) : null,
+    canDecide
+      ? h(
+          'div',
+          {},
+          ask,
+          h(
+            'div',
+            { class: 'row' },
+            h('button', { class: 'small primary', onclick: () => void req('ticket.approve', { ticketId: t.id }).then(patchTicket) }, 'Approve'),
+            h('button', { class: 'small', onclick: () => ask.value.trim() && void req('ticket.requestChanges', { ticketId: t.id, markdown: ask.value.trim() }).then(patchTicket) }, 'Request changes')
+          )
+        )
+      : null
+  )
+}
+const isRunning = (t: Ticket) => !!t.run && !t.run.endedAt && ['starting', 'working', 'blocked', 'waiting'].includes(t.run.state)
 
 function renderLabelPicker(t: Ticket) {
   const set = (labels: string[]) => void req('ticket.update', { ticketId: t.id, patch: { labels } }).then(patchTicket)
@@ -953,7 +1002,7 @@ function openCreateDialog() {
   if (!snap) return
   const s = snap
   const first = s.board.stages.find((st) => !st.triggersAgent && !st.isDone && !st.isReview) ?? s.board.stages[0]
-  const v = { stageId: first?.id ?? '', priority: 'none' as Priority, agent: '', project: '' }
+  const v = { stageId: first?.id ?? '', priority: 'none' as Priority, agent: '', project: '', approval: '' }
   const project = h('select', {}, h('option', { value: '' }, 'No project (runs in the vault)'))
   project.onchange = () => (v.project = project.value)
   void req('projects.list').then(({ projects }: { projects: { id: string; name: string; path: string }[] }) => {
@@ -974,6 +1023,7 @@ function openCreateDialog() {
       h('label', { class: 'field' }, h('span', {}, 'Title'), title),
       h('label', { class: 'field' }, h('span', {}, 'Description'), desc),
       h('label', { class: 'field' }, h('span', {}, 'Labels (comma-separated)'), labels),
+      select('Approval', '', [['', `Board default (${s.board.defaultApproval === 'auto' ? 'automated' : 'person'})`], ['hitl', '👤 Person approves'], ['auto', '🤖 Automated review']], (x) => (v.approval = x)),
       h('label', { class: 'field' }, h('span', {}, 'Project'), project, h('small', { class: 'muted' }, 'The note goes to tickets/<project>/ in the vault. With a project the agent works in a new worktree of it.')),
       h(
         'div',
@@ -986,7 +1036,7 @@ function openCreateDialog() {
     async () => {
       const repo = v.project === DEFAULT ? { repoMode: 'default' } : { project: v.project || null }
       const names = labels.value.split(',').map((x) => x.trim()).filter(Boolean)
-      const t: Ticket = await req('ticket.create', { boardId: s.board.id, title: title.value.trim(), description: desc.value, stageId: v.stageId, priority: v.priority, agent: v.agent || null, labels: names, ...repo })
+      const t: Ticket = await req('ticket.create', { boardId: s.board.id, title: title.value.trim(), description: desc.value, stageId: v.stageId, priority: v.priority, agent: v.agent || null, labels: names, approval: (v.approval || null) as ApprovalMode | null, ...repo })
       refetchSoon() // new labels joined the board
       setSnap({ ...snap!, tickets: [...snap!.tickets.filter((x) => x.id !== t.id), t] })
     }
@@ -1002,6 +1052,11 @@ function openSettings() {
   const vault = h('input', { value: b.vaultPath, required: true, maxlength: 1000, class: 'mono' })
   const packs = h('input', { type: 'checkbox', checked: b.showPacks !== false })
   const autoStart = h('input', { type: 'checkbox', checked: b.autoStart === true })
+  const approvalSel = h('select', {}, h('option', { value: 'hitl', selected: b.defaultApproval !== 'auto' }, '👤 A person approves'), h('option', { value: 'auto', selected: b.defaultApproval === 'auto' }, '🤖 Automated review'))
+  const rAgent = h('select', {}, ...[...new Set([b.reviewer.agent, ...snap.agents])].map((a) => h('option', { value: a, selected: a === b.reviewer.agent }, a)))
+  const rModel = h('input', { value: b.reviewer.model, maxlength: 80, class: 'mono small-input', title: 'Claude only' })
+  const rEffort = h('select', { class: 'small-input', title: 'Claude only' }, ...['low', 'medium', 'high', 'xhigh', 'max'].map((e) => h('option', { value: e, selected: e === b.reviewer.effort }, e)))
+  const rRounds = h('input', { type: 'number', min: 1, max: 5, value: String(b.reviewer.maxRounds), class: 'small-input' })
   let labels: BoardLabel[] = b.labels.map((l) => ({ ...l }))
   const labelRows = h('div', { class: 'label-rows' })
   const drawLabels = () =>
@@ -1037,6 +1092,8 @@ function openSettings() {
       h('label', { class: 'field' }, h('span', {}, 'Name'), name),
       h('label', { class: 'field' }, h('span', {}, 'Vault'), vault, h('small', { class: 'muted' }, 'Tickets are notes in tickets/<project>/ of this folder. No-project tickets run here.')),
       h('fieldset', { class: 'stages' }, h('legend', {}, 'Labels'), labelRows),
+      h('label', { class: 'field' }, h('span', {}, 'Default approval'), approvalSel),
+      h('fieldset', { class: 'stages' }, h('legend', {}, 'Automated reviewer'), h('div', { class: 'row' }, rAgent, rModel, rEffort, h('span', { class: 'small muted' }, 'rounds'), rRounds)),
       h('label', { class: 'row' }, autoStart, h('span', {}, 'When a ticket is Done, start the tickets waiting on it in Todo')),
       h('label', { class: 'row' }, packs, h('span', {}, 'Show active TechLead task packs (projects/*/initiatives/*/3. tasks/)')),
       h('label', { class: 'field' }, h('span', {}, 'Default project'), project, h('small', { class: 'muted' }, 'Preselected for new tickets. Its worktrees without a ticket show as untracked sessions.')),
@@ -1045,13 +1102,13 @@ function openSettings() {
         'fieldset',
         { class: 'stages' },
         h('legend', {}, 'Stages'),
-        ...b.stages.map((st, i) => h('div', { class: 'row' }, stageInputs[i], h('small', { class: 'muted' }, st.triggersAgent ? '⚡ starts agent' : st.isReview ? 'review' : st.isDone ? 'done' : '')))
+        ...b.stages.map((st, i) => h('div', { class: 'row' }, stageInputs[i], h('small', { class: 'muted' }, st.triggersAgent ? '⚡ starts agent' : st.isAutoReview ? '🤖 automated review' : st.isReview ? 'review' : st.isDone ? 'done' : '')))
       )
     ],
     async () => {
       const s: BoardSnapshot = await req('board.update', {
         boardId: b.id,
-        patch: { name: name.value.trim(), vaultPath: vault.value.trim(), showPacks: packs.checked, autoStart: autoStart.checked, labels: labels.map((l) => ({ ...l, name: l.name.trim() })).filter((l) => l.name), projectId: project.value || null, defaultAgent: agent.value, stages: b.stages.map((st, i) => ({ ...st, name: stageInputs[i].value.trim() || st.name })) }
+        patch: { name: name.value.trim(), vaultPath: vault.value.trim(), showPacks: packs.checked, autoStart: autoStart.checked, defaultApproval: approvalSel.value as ApprovalMode, reviewer: { agent: rAgent.value, model: rModel.value.trim(), effort: rEffort.value, maxRounds: Number(rRounds.value) }, labels: labels.map((l) => ({ ...l, name: l.name.trim() })).filter((l) => l.name), projectId: project.value || null, defaultAgent: agent.value, stages: b.stages.map((st, i) => ({ ...st, name: stageInputs[i].value.trim() || st.name })) }
       })
       setSnap(s, true)
     }

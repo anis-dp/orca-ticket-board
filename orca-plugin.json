@@ -71,6 +71,11 @@
         "id": "open",
         "title": "Ticket Board: Open board"
       }
+    ],
+    "hooks": [
+      {
+        "event": "agent.launch.before"
+      }
     ]
   },
   "capabilities": [

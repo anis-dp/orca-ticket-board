@@ -5,7 +5,7 @@
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
-import type { Board, PackInfo, Priority, RepoMode, Ticket, TicketRepo } from '../protocol'
+import type { ApprovalMode, Board, PackInfo, Priority, RepoMode, Ticket, TicketRepo } from '../protocol'
 
 export const TICKETS_DIR = 'tickets'
 export const NO_PROJECT = 'no-project'
@@ -46,7 +46,7 @@ export function nextKey(board: Board, tickets: Ticket[], project: string | null)
 export function statusOf(board: Board, stageId: string, blocked = false): { status: string; letter: string } {
   const stage = board.stages.find((s) => s.id === stageId)
   if (stage?.isDone) return { status: 'done', letter: 'x' }
-  if (stage?.triggersAgent || stage?.isReview) return { status: 'in_progress', letter: 'w' }
+  if (stage?.triggersAgent || stage?.isReview || stage?.isAutoReview) return { status: 'in_progress', letter: 'w' }
   return blocked ? { status: 'blocked', letter: 'b' } : { status: 'open', letter: 'o' }
 }
 
@@ -170,7 +170,7 @@ const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').repla
 
 /** What a note defines. Merged over the runtime ticket by key (store.ts). */
 export type NoteDef = Pick<Ticket, 'key' | 'title' | 'description' | 'stageId' | 'project' | 'repoMode' | 'pack' | 'dependsOn' | 'summary' | 'notePath'> &
-  Partial<Pick<Ticket, 'priority' | 'agent' | 'repos' | 'labels'>> & { createdAt: number } // pack tasks keep these in runtime
+  Partial<Pick<Ticket, 'priority' | 'agent' | 'repos' | 'labels' | 'approval'>> & { createdAt: number } // pack tasks keep these in runtime
 
 const exists = (p: string) => stat(p).then(() => true, () => false)
 
@@ -206,6 +206,7 @@ export async function readNotes(board: Board): Promise<NoteDef[]> {
         repos: reposOf(valueOf(blocks, 'repos')),
         pack: null,
         labels: list(valueOf(blocks, 'labels')),
+        approval: (['hitl', 'auto'] as ApprovalMode[]).find((a) => a === str(valueOf(blocks, 'approval'))) ?? null,
         dependsOn: list(valueOf(blocks, 'depends_on')).map((x) => x.toUpperCase()),
         createdAt: info.birthtimeMs || info.mtimeMs
       })
@@ -236,6 +237,10 @@ export async function writeNote(board: Board, t: Ticket, blocked = false): Promi
   setBlock(blocks, scalar('agent', t.agent ?? ''), 'priority')
   setBlock(blocks, flow('labels', t.labels), 'priority')
   setBlock(blocks, flow('depends_on', t.dependsOn), 'labels')
+  setBlock(blocks, scalar('approval', t.approval ?? ''), 'repos')
+  // The result of the review, next to the approval mode (the summary itself is ## Outcome).
+  const verdict = reviewLine(t)
+  if (verdict) setBlock(blocks, scalar('review', verdict), 'approval')
   setBlock(blocks, scalar('repo_mode', t.repoMode), 'depends_on')
   if (t.project) setBlock(blocks, scalar('project', t.project), 'repo_mode')
   else if (blocks.some((b) => b.key === 'project')) blocks.splice(blocks.findIndex((b) => b.key === 'project'), 1)
@@ -270,13 +275,23 @@ function newBlocks(t: Ticket, folder: string, letter: string, slug: string): Blo
     scalar('repo_mode', t.repoMode),
     ...(t.project ? [scalar('project', t.project)] : []),
     jsonList('repos', t.repos.map(repoLine)),
-    scalar('approval', 'hitl'),
+    scalar('approval', t.approval ?? ''),
     scalar('agent', t.agent ?? ''),
     scalar('updated', today()),
     blockList('sources', []),
     blockList('tags', ['kind/task', 'task/ticket']),
     blockList('aliases', [`${keyNumber(t.key)}. ${letter} - ${slug} · tickets/${folder}`])
   ]
+}
+
+/** "approved by claude (round 1)", "approved by person", "changes requested (round 2)"; '' before any. */
+function reviewLine(t: Ticket): string {
+  const r = t.review
+  if (r.verdict === 'approved' && r.approvedBy) {
+    const who = r.approvedBy.kind === 'agent' ? r.approvedBy.agent : r.approvedBy.kind
+    return `approved by ${who}${r.approvedBy.kind === 'agent' ? ` (round ${r.round})` : ''}`
+  }
+  return r.verdict === 'changes_requested' ? `changes requested (round ${r.round})` : ''
 }
 
 export async function deleteNote(board: Board, t: Ticket): Promise<void> {

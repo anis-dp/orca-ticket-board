@@ -11,7 +11,7 @@ this fork; nothing goes upstream.
 | P3 | TechLead task packs on the board | ✅ done 2026-12-10 |
 | P4 | Labels UI + filters + project views | ✅ done 2026-12-10 |
 | P5 | Depends on | ✅ done 2026-12-10 |
-| P6 | Approval: automated (Claude Opus 5.5, medium) or HITL | planned |
+| P6 | Approval: automated (Claude Opus 5.5, medium) or HITL | ✅ built 2026-12-10 · live reviewer run pending Claude CLI onboarding |
 | P7 | README, screenshots, 0.2.0 tag | planned |
 
 All shapes start in `src/protocol.ts`, as that file's header asks.
@@ -393,6 +393,32 @@ In Progress ─agent done─▶ hitl ─▶ Review ─person: Approve─▶ Done
                                    ├ changes requested, round < 2 ─▶ In Progress (findings → work agent)
                                    └ changes requested, round = 2 ─▶ Review + notification (falls back to you)
 ```
+
+### Built (P6) ✅, live check pending
+
+- Approval per ticket (`approval:` in the note; runtime for pack tasks), board default, reviewer
+  config (agent, model, effort, 1–5 rounds) in settings. Stages gain **AI Review** (`isAutoReview`);
+  existing boards get it on load, and saving stages keeps the flag.
+- hitl: done → Review; **Approve** / **Request changes** in the drawer (changes restart the agent in
+  the same worktree with the comment). Dragging to Done counts as a person's approval.
+- auto: done → AI Review → reviewer; `submit_review` approved → Done (dependents may auto-start),
+  changes → rework in the same worktree; after `maxRounds` (2) a person decides in Review; a
+  reviewer that stops without a verdict hands it to a person; Done by hand is a recorded override.
+  Dragging into AI Review starts the reviewer.
+- Note: `approval:` and `review: approved by claude (round 1)` / `approved by person` /
+  `changes requested (round 2)`.
+- **Reviewer launch:** `agent.launch` (Orca's managed launch) + an `agent.launch.before` hook that
+  adds `--model '<model>' --effort '<effort>'` to that one launch (`contributes.hooks`). A plain
+  `terminal.create` command was tried first and dropped.
+- **Found live:** Orca caps one storage value at 256 KiB; the single `tickets:<board>` runtime array
+  with 186 pack tasks overflowed it (since P3, runtime saves failed with packs shown; also the P4
+  delete error). Runtime is now one value per ticket (`rt:<board>:<key>`) without the note text;
+  untouched pack tasks aren't stored; only changed tickets are written; the old array is removed.
+- **Live check blocked:** every Claude Orca starts in a terminal on this Mac stops at Claude Code's
+  first-run onboarding (`~/.claude.json` has no onboarding record), so the reviewer never got its
+  prompt. Owner: Andrii, one-time: run `claude` in a terminal and finish onboarding. Blocks: the
+  live confirmation that Orca reports the reviewer's status and that `submit_review` lands.
+- Tests 24/24.
 
 ### Starting the reviewer with a fixed model (D3)
 

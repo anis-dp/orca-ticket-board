@@ -14,6 +14,25 @@ export interface Stage {
   /** Where a ticket goes when its agent finishes. Default board: "Review". */
   isReview?: boolean
   isDone?: boolean
+  /** Automated review: a reviewer agent checks the work here ("AI Review"). */
+  isAutoReview?: boolean
+}
+
+/** hitl: a person approves in Review. auto: a reviewer agent approves, or sends it back (up to maxRounds). */
+export type ApprovalMode = 'hitl' | 'auto'
+export interface ReviewerConfig {
+  agent: AgentKind
+  /** Claude only: passed as --model / --effort. */
+  model: string
+  effort: string
+  maxRounds: number
+}
+export interface ReviewState {
+  round: number // automated review rounds so far
+  verdict: 'approved' | 'changes_requested' | null // of the latest round or approval
+  findings: string | null
+  approvedBy: Author | null
+  approvedAt: number | null
 }
 
 export interface Board {
@@ -29,6 +48,8 @@ export interface Board {
   prefixes: Record<string, string>
   /** Free labels and their colors. Project, initiative and lane chips are derived, not labels. */
   labels: BoardLabel[]
+  defaultApproval: ApprovalMode
+  reviewer: ReviewerConfig
   /** When a ticket reaches Done, start dependents waiting in the stage before the agent stage. */
   autoStart: boolean
   /** Show active TechLead packs (projects/<p>/initiatives/<i>/3. tasks/) on the board. */
@@ -51,6 +72,8 @@ export type RunState = 'starting' | 'working' | 'blocked' | 'waiting' | 'done' |
 
 /** The agent run attached to a ticket (one at a time). */
 export interface AgentRun {
+  /** work: the ticket's agent. review: the automated reviewer. */
+  role: 'work' | 'review'
   agent: AgentKind
   workspaceId: string
   terminalId: string | null
@@ -139,6 +162,9 @@ export interface Ticket {
   repoMode: RepoMode
   /** Set for TechLead pack tasks: the board only changes their status, letter and ## Outcome. */
   pack: PackInfo | null
+  /** null = board default (note `approval:`; runtime only for pack tasks). */
+  approval: ApprovalMode | null
+  review: ReviewState
   /** Label names (note frontmatter `labels:`; runtime only for pack tasks). */
   labels: string[]
   /** Keys of tickets this one depends on; met when they are Done (note `depends_on:`; read-only on pack tasks). */
@@ -207,7 +233,7 @@ declare module 'orca' {
     'board.create': { input: { name: string; keyPrefix: string }; output: BoardSnapshot }
     'board.get': { input: { boardId: string }; output: BoardSnapshot }
     'board.update': {
-      input: { boardId: string; patch: Partial<Pick<Board, 'name' | 'projectId' | 'vaultPath' | 'showPacks' | 'labels' | 'autoStart' | 'defaultAgent' | 'stages'>> }
+      input: { boardId: string; patch: Partial<Pick<Board, 'name' | 'projectId' | 'vaultPath' | 'showPacks' | 'labels' | 'autoStart' | 'defaultApproval' | 'reviewer' | 'defaultAgent' | 'stages'>> }
       output: BoardSnapshot
     }
     /** Orca projects (git repos) to pick from for board.projectId. */
@@ -215,11 +241,11 @@ declare module 'orca' {
 
     'ticket.create': {
       /** project: null = none; undefined with repoMode 'default' = the board's default project. */
-      input: { boardId: string; title: string; description?: string; stageId?: string; priority?: Priority; agent?: AgentKind | null; project?: string | null; repoMode?: RepoMode; labels?: string[] }
+      input: { boardId: string; title: string; description?: string; stageId?: string; priority?: Priority; agent?: AgentKind | null; project?: string | null; repoMode?: RepoMode; labels?: string[]; approval?: ApprovalMode | null }
       output: Ticket
     }
     'ticket.update': {
-      input: { ticketId: string; patch: Partial<Pick<Ticket, 'title' | 'description' | 'priority' | 'agent' | 'labels' | 'dependsOn'>> }
+      input: { ticketId: string; patch: Partial<Pick<Ticket, 'title' | 'description' | 'priority' | 'agent' | 'labels' | 'dependsOn' | 'approval'>> }
       output: Ticket
     }
     /** Move (and reorder). Entering a triggersAgent stage starts the agent. */
@@ -237,6 +263,10 @@ declare module 'orca' {
     'ticket.repo.remove': { input: { ticketId: string; repo: string }; output: Ticket }
     'ticket.link.add': { input: { ticketId: string; repo: string; kind: RepoLinkKind; url: string; title?: string }; output: Ticket }
     'ticket.link.remove': { input: { ticketId: string; repo: string; url: string }; output: Ticket }
+    /** A person approves the work: the ticket moves to Done. */
+    'ticket.approve': { input: { ticketId: string }; output: Ticket }
+    /** A person sends it back: the comment goes to the agent, which restarts in the same worktree. */
+    'ticket.requestChanges': { input: { ticketId: string; markdown: string }; output: Ticket }
     /** Open the ticket's vault note in Orca. */
     'note.open': { input: { ticketId: string }; output: { ok: true } }
     /** Show the run's workspace + terminal in Orca. */
@@ -269,6 +299,7 @@ declare module 'orca' {
 //   list_repos      { key }                                  → Orca git projects + the ticket's repos
 //   add_repo        { key, repo, reason }                    → worktree of that repo for the ticket; its path
 //   link_repo       { key, repo, kind, url, title? }         → a branch/PR/commit/issue link on one of its repos
+//   submit_review   { key, verdict, findings }               → reviewer only: approved → Done; changes_requested → rework
 
 export const MCP_PORT = 47831
 export const MCP_URL = `http://127.0.0.1:${MCP_PORT}/mcp`

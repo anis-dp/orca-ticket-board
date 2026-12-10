@@ -3,11 +3,24 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { after } from 'node:test'
+import { assert, mockHost, mountWorker as mount, test } from 'orca/testing'
 import type { Ticket } from '../protocol'
 import * as main from './index'
 
 process.env.TICKET_BOARD_MCP_PORT = '0'
+
+// A failing assert skips its test's deactivate(); close every worker at the end so its MCP
+// server can't keep the run alive.
+const mounted: { deactivate(): Promise<void> }[] = []
+const mountWorker: typeof mount = async (...args) => {
+  const w = await mount(...args)
+  mounted.push(w)
+  return w
+}
+after(async () => {
+  for (const w of mounted) await w.deactivate().catch(() => {})
+})
 
 /** A fresh vault per test; boards created after this point use it. */
 function newVault(): string {
@@ -77,7 +90,7 @@ test('creates a board and a ticket', async () => {
   assert.equal(ticket.stageId, 'backlog')
   assert.equal(ticket.notePath, 'tickets/app/1. o - fix-the-login-bug.md')
   const snap = await worker.request('board.get', { boardId })
-  assert.deepEqual(snap.board.stages.map((s) => s.name), ['Backlog', 'Todo', 'In Progress', 'Review', 'Done'])
+  assert.deepEqual(snap.board.stages.map((s) => s.name), ['Backlog', 'Todo', 'In Progress', 'AI Review', 'Review', 'Done'])
   assert.equal(snap.tickets.length, 1)
   const other = await worker.request('ticket.create', { boardId, title: 'Where is X?' })
   assert.equal(other.key, 'TB-1') // no-project tickets use the board's own prefix
@@ -551,5 +564,141 @@ test('pack tasks are gated by their depends_on, which stays read-only', async ()
   const second = tickets.find((t) => t.key === 'DEMO-2')!
   await assert.rejects(worker.request('ticket.move', { ticketId: second.id, stageId: 'progress' }), /DEMO-2 is blocked by DEMO-1/)
   await assert.rejects(worker.request('ticket.update', { ticketId: second.id, patch: { dependsOn: [] } }), /its depends_on is in its note/)
+  await worker.deactivate()
+})
+
+/** Starts APP-1 (worktree ws-1) and has its agent report done, with the given approval mode. */
+async function workDone(approval: 'hitl' | 'auto') {
+  const ctx = await setup()
+  const { worker, ticket } = ctx
+  await worker.request('ticket.update', { ticketId: ticket.id, patch: { approval } })
+  await worker.request('ticket.move', { ticketId: ticket.id, stageId: 'progress' })
+  const call = await mcpClient(worker)
+  const get = async () => (await worker.request('board.get', { boardId: ctx.boardId })).tickets.find((t) => t.id === ticket.id) as Ticket
+  return { ...ctx, call, get }
+}
+
+test('hitl: the agent finishes into Review; a person approves or requests changes', async () => {
+  const { host, worker, ticket, call, get, vault } = await workDone('hitl')
+  assert.ok((await call('submit_review', { key: 'APP-1', verdict: 'approved', findings: 'x' })).error) // not a reviewer
+  await call('complete_ticket', { key: 'APP-1', summary: 'Fixed.' })
+  assert.equal((await get()).stageId, 'review')
+  assert.equal(host.callsOf('agent.launch').length, 0) // no reviewer
+
+  let t = await worker.request('ticket.requestChanges', { ticketId: ticket.id, markdown: 'Add a test for Safari.' })
+  assert.deepEqual([t.stageId, t.review.verdict, t.run?.role, t.run?.workspaceId], ['progress', 'changes_requested', 'work', 'ws-1'])
+  const [relaunch] = host.callsOf('agent.launch') as { workspaceId: string; prompt: string }[]
+  assert.equal(relaunch.workspaceId, 'ws-1') // same worktree
+  assert.match(relaunch.prompt, /Changes requested: Add a test for Safari\./)
+
+  await call('complete_ticket', { key: 'APP-1', summary: 'Fixed, with a Safari test.' })
+  t = await worker.request('ticket.approve', { ticketId: ticket.id })
+  assert.deepEqual([t.stageId, t.review.verdict, t.review.approvedBy?.kind], ['done', 'approved', 'person'])
+  assert.match(note(vault, (await get()).notePath!), /\napproval: hitl\nreview: approved by person\n/)
+  await worker.deactivate()
+})
+
+test('auto: Claude Opus 5.5 reviews in the worktree; approved → Done', async () => {
+  const { host, worker, call, get, vault } = await workDone('auto')
+  assert.match((await call('complete_ticket', { key: 'APP-1', summary: "Fixed the user's redirect." })).text, /automated reviewer/)
+  let t = await get()
+  assert.deepEqual([t.stageId, t.run?.role, t.run?.agent, t.run?.terminalId, t.review.round], ['ai-review', 'review', 'claude', 'term-v', 1])
+  // Started like any agent (Orca's Claude setup, status hooks), in the ticket's worktree...
+  const [launch] = host.callsOf('agent.launch') as { workspaceId: string; agent: string; prompt: string }[]
+  assert.deepEqual([launch.workspaceId, launch.agent], ['ws-1', 'claude'])
+  assert.ok(launch.prompt.startsWith('You are the reviewer for ticket APP-1: Fix the login bug! (round 1 of 2)'), launch.prompt.slice(0, 90))
+  assert.match(launch.prompt, /submit_review with key="APP-1"/)
+  // ...and the launch hook gives that one launch the board's model and effort.
+  const hooked = await worker.hooks.fire('agent.launch.before', { agent: 'claude', workspaceId: 'ws-1', workspaceKind: 'worktree', command: 'claude', env: {} })
+  assert.deepEqual(hooked, { kind: 'continue', event: { agent: 'claude', workspaceId: 'ws-1', workspaceKind: 'worktree', command: "claude --model 'claude-opus-5-5' --effort 'medium'", env: {} } })
+  const other = await worker.hooks.fire('agent.launch.before', { agent: 'claude', workspaceId: 'ws-1', workspaceKind: 'worktree', command: 'claude', env: {} })
+  assert.deepEqual(other, { kind: 'continue', event: { agent: 'claude', workspaceId: 'ws-1', workspaceKind: 'worktree', command: 'claude', env: {} } }) // used once
+
+  assert.ok((await call('complete_ticket', { key: 'APP-1', summary: 'x' })).error) // the reviewer can't complete
+  await call('submit_review', { key: 'APP-1', verdict: 'approved', findings: 'Diff matches the objective; tests pass.' })
+  t = await get()
+  assert.deepEqual([t.stageId, t.review.verdict, t.review.approvedBy], ['done', 'approved', { kind: 'agent', agent: 'claude' }])
+  assert.match(note(vault, t.notePath!), /\nreview: approved by claude \(round 1\)\n/)
+  assert.ok(t.comments.some((c) => c.author.kind === 'agent' && /Review round 1: approved/.test(c.markdown)))
+  await worker.deactivate()
+})
+
+test('auto: changes go back to the agent; after two rounds a person decides', async () => {
+  const { host, worker, ticket, call, get } = await workDone('auto')
+  await call('complete_ticket', { key: 'APP-1', summary: 'v1' })
+  await call('submit_review', { key: 'APP-1', verdict: 'changes_requested', findings: 'Handle the expired token.' })
+  let t = await get()
+  assert.deepEqual([t.stageId, t.run?.role, t.run?.workspaceId, t.review.round], ['progress', 'work', 'ws-1', 1])
+  assert.match((host.callsOf('agent.launch') as { prompt: string }[])[1].prompt, /Handle the expired token\./) // [0] was the reviewer
+
+  await call('complete_ticket', { key: 'APP-1', summary: 'v2' })
+  assert.equal((await get()).review.round, 2)
+  await call('submit_review', { key: 'APP-1', verdict: 'changes_requested', findings: 'Still fails on refresh.' })
+  t = await get()
+  assert.deepEqual([t.stageId, t.review.verdict], ['review', 'changes_requested']) // a person decides
+  assert.ok(t.comments.some((c) => /No approval after 2 review rounds/.test(c.markdown)))
+  assert.equal((host.callsOf('agent.launch') as { prompt: string }[]).filter((c) => c.prompt.startsWith('You are the reviewer')).length, 2)
+  const overview = await worker.request('overview.get')
+  assert.deepEqual(overview.needsYou.map((n) => [n.key, n.reason]), [['APP-1', 'review']])
+  await worker.request('ticket.approve', { ticketId: ticket.id })
+  assert.equal((await get()).stageId, 'done')
+  await worker.deactivate()
+})
+
+test('auto: a reviewer that stops without a verdict hands it to a person; Done by hand is recorded', async () => {
+  const { worker, ticket, call, get } = await workDone('auto')
+  await call('complete_ticket', { key: 'APP-1', summary: 'v1' })
+  const status = (state: 'working' | 'done') => worker.emit('agent.status.changed', { workspaceId: 'ws-1', paneKey: 'r', terminalId: 'term-v', state, receivedAt: Date.now() })
+  await status('working')
+  await status('done')
+  let t = await get()
+  assert.equal(t.stageId, 'review')
+  assert.ok(t.comments.some((c) => /stopped without a verdict/.test(c.markdown)))
+
+  // Dragging an auto ticket to Done is a person's override, and recorded.
+  await worker.request('ticket.move', { ticketId: ticket.id, stageId: 'done' })
+  t = await get()
+  assert.deepEqual([t.review.verdict, t.review.approvedBy?.kind], ['approved', 'person'])
+  assert.ok(t.comments.some((c) => /skipping the automated review/.test(c.markdown)))
+  await worker.deactivate()
+})
+
+test('dragging into AI Review starts the reviewer; reviewer settings are validated', async () => {
+  const { host, worker, boardId, ticket } = await workDone('hitl')
+  await worker.emit('agent.status.changed', { workspaceId: 'ws-1', paneKey: 'p1', terminalId: 'term-1', state: 'working', receivedAt: Date.now() })
+  await worker.emit('agent.status.changed', { workspaceId: 'ws-1', paneKey: 'p1', terminalId: 'term-1', state: 'done', receivedAt: Date.now() })
+  await worker.request('ticket.move', { ticketId: ticket.id, stageId: 'ai-review' })
+  assert.ok((host.callsOf('agent.launch') as { prompt: string }[]).some((c) => c.prompt.startsWith('You are the reviewer')))
+
+  const bad = (reviewer: object) => worker.request('board.update', { boardId, patch: { reviewer: reviewer as never } })
+  await assert.rejects(bad({ agent: 'claude', model: 'claude-opus-5-5', effort: 'huge', maxRounds: 2 }), /effort must be one of/)
+  await assert.rejects(bad({ agent: 'claude', model: 'claude-opus-5-5', effort: 'medium', maxRounds: 9 }), /maxRounds must be 1 to 5/)
+  const snap = await worker.request('board.update', { boardId, patch: { defaultApproval: 'auto', reviewer: { agent: 'claude', model: 'claude-opus-5-5', effort: 'high', maxRounds: 3 } } })
+  // Saving stages (settings) keeps the AI Review flag: no second AI Review column on the next load.
+  await worker.request('board.update', { boardId, patch: { stages: snap.board.stages } })
+  assert.deepEqual((await worker.request('board.get', { boardId })).board.stages.filter((x) => x.isAutoReview).map((x) => x.id), ['ai-review'])
+  assert.deepEqual([snap.board.defaultApproval, snap.board.reviewer.effort, snap.board.reviewer.maxRounds], ['auto', 'high', 3])
+  await worker.deactivate()
+})
+
+test('runtime state is one storage value per ticket, without the note text; untouched pack tasks are not stored', async () => {
+  const { host, worker, boardId, ticket, vault } = await setup()
+  writePack(vault)
+  await worker.request('ticket.update', { ticketId: ticket.id, patch: { description: 'd'.repeat(5000) } })
+  await worker.request('ticket.comment', { ticketId: ticket.id, markdown: 'hello' })
+  const demo = (await worker.request('board.get', { boardId })).tickets.find((t) => t.key === 'DEMO-2')!
+  await worker.request('ticket.update', { ticketId: demo.id, patch: { priority: 'high' } })
+
+  const storage = host.data().storage
+  const rt = Object.keys(storage).filter((k) => k.startsWith(`rt:${boardId}:`)).sort()
+  assert.deepEqual(rt, [`rt:${boardId}:APP-1`, `rt:${boardId}:DEMO-2`]) // DEMO-1/3/5 untouched
+  const app = storage[`rt:${boardId}:APP-1`] as Record<string, unknown>
+  assert.equal(app.description, undefined) // the note has it
+  assert.equal((app.comments as unknown[]).length, 1)
+  assert.equal(storage[`tickets:${boardId}`], undefined) // no single big array
+
+  // Runtime survives a reload from storage, merged with the note.
+  const t = (await worker.request('board.get', { boardId })).tickets.find((x) => x.key === 'DEMO-2')!
+  assert.deepEqual([t.priority, t.title], ['high', 'Second task'])
   await worker.deactivate()
 })

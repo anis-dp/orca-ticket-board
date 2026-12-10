@@ -23,6 +23,25 @@ export const systemComment = (markdown: string): Comment => ({ id: newId('c_'), 
 const notify = (ctx: Ctx, title: string, body?: string) =>
   ctx.orca.host.call('notifications.show', { title, body }).catch((e) => ctx.orca.log(`notify failed: ${e}`))
 
+export const approvalOf = (board: Board, t: Ticket) => t.approval ?? board.defaultApproval
+
+/**
+ * After the work agent finishes. hitl → Review (a person approves). auto → AI Review; the caller then
+ * starts the reviewer (startReview) outside the store lock. Returns what happened.
+ */
+export function afterWork(board: Board, tickets: Ticket[], t: Ticket): 'review' | 'auto-review' | null {
+  const here = board.stages.find((s) => s.id === t.stageId)
+  if (here?.isDone || here?.isReview || here?.isAutoReview) return null
+  const ai = board.stages.find((s) => s.isAutoReview)
+  if (approvalOf(board, t) === 'auto' && ai) {
+    t.stageId = ai.id
+    placeInColumn(tickets, t)
+    return 'auto-review'
+  }
+  moveToReview(board, tickets, t)
+  return 'review'
+}
+
 /** Move to the board's review stage, if it has one and the ticket is not done already. */
 export function moveToReview(board: Board, tickets: Ticket[], ticket: Ticket): void {
   const review = board.stages.find((s) => s.isReview)
@@ -109,14 +128,15 @@ export async function vaultWorkspace(ctx: Ctx, board: Board): Promise<string> {
 }
 
 /** Start the ticket's agent unless one is running. Throws when it has nowhere to run (resolveTarget). */
-export async function startRun(ctx: Ctx, ticketId: string, opts: { force?: boolean } = {}): Promise<Ticket> {
+export async function startRun(ctx: Ctx, ticketId: string, opts: { force?: boolean; rework?: boolean } = {}): Promise<Ticket> {
   // Claim the run under the lock (state starting, no workspace yet) so a second start is a no-op,
   // then create the workspace outside it: worktree setup can take a while.
   const claim = await ctx.store.editTicket(
     (t) => t.id === ticketId,
     async (t, board, tickets) => {
       if (isActive(t.run)) return null
-      const waiting = blockedBy(board, tickets, t)
+      // Rework after a review was already past the gate once.
+      const waiting = opts.rework ? [] : blockedBy(board, tickets, t)
       if (waiting.length && !opts.force) fail(`${t.key} is blocked by ${waiting.join(', ')}. Use Start anyway to start it now.`, 'conflict')
       if (waiting.length) t.comments.push(systemComment(`Started anyway while blocked by ${waiting.join(', ')}.`))
       const target = await resolveTarget(ctx, board, t)
@@ -124,7 +144,7 @@ export async function startRun(ctx: Ctx, ticketId: string, opts: { force?: boole
       const now = Date.now()
       // A finished run whose worktree still exists: rerun there instead of making a new worktree.
       const reuse = t.run && !t.run.endedAt && t.run.workspaceId ? t.run.workspaceId : null
-      t.run = { agent, workspaceId: reuse ?? '', terminalId: null, state: 'starting', startedAt: now, stateAt: now, endedAt: null }
+      t.run = { role: 'work', agent, workspaceId: reuse ?? '', terminalId: null, state: 'starting', startedAt: now, stateAt: now, endedAt: null }
       return { target, agent, reuse, name: `${t.key.toLowerCase()}-${slug(t.title)}`.replace(/-$/, ''), prompt: buildPrompt(t, board.vaultPath, tickets) }
     }
   )
@@ -192,14 +212,152 @@ export async function onAgentStatus(ctx: Ctx, e: StatusEvent): Promise<void> {
     if (next === prev) return null
     run.state = next
     run.stateAt = Date.now()
+    if (next === 'done' && run.role === 'review') {
+      // The reviewer stopped without submit_review: a person decides.
+      if (t.review.verdict || !board.stages.find((s) => s.id === t.stageId)?.isAutoReview) return null
+      t.comments.push(systemComment('The reviewer stopped without a verdict. Review it yourself.'))
+      moveToReview(board, tickets, t)
+      return { title: `${t.key} needs your review`, body: t.title }
+    }
     if (next === 'done') {
-      if (board.stages.find((s) => s.id === t.stageId)?.triggersAgent) moveToReview(board, tickets, t)
-      return { title: `${t.key} is ready for review`, body: t.title }
+      if (!board.stages.find((s) => s.id === t.stageId)?.triggersAgent) return { title: `${t.key} is ready for review`, body: t.title }
+      const after = afterWork(board, tickets, t)
+      return after === 'auto-review' ? { review: t.id } : { title: `${t.key} is ready for review`, body: t.title }
     }
     if (next === 'blocked' || next === 'waiting') return { title: `${t.key} needs you`, body: t.title }
     return null
   })
-  if (say) await notify(ctx, say.title, say.body)
+  if (say?.review) await startReview(ctx, say.review)
+  else if (say?.title) await notify(ctx, say.title, say.body)
+}
+
+// ── automated review ─────────────────────────────────────────────────────────────────────
+
+/** POSIX single-quoting for the flags the launch hook adds. */
+const sh = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
+
+/**
+ * Reviewer launches waiting for Orca's `agent.launch.before` hook. agent.launch takes no model or
+ * effort, so the reviewer starts like any agent (Orca's managed launch: the prompt is sent once the
+ * CLI is ready) and the hook adds `--model … --effort …` to that one launch (D3).
+ */
+const reviewLaunches: { workspaceId: string; flags: string; at: number }[] = []
+
+/** For the hook: the flags of the reviewer launch this event is, or null. Each is used once. */
+export function takeReviewFlags(e: { agent: string; workspaceId: string | null }): string | null {
+  const now = Date.now()
+  for (let i = reviewLaunches.length - 1; i >= 0; i--) if (now - reviewLaunches[i].at > 30_000) reviewLaunches.splice(i, 1)
+  if (e.agent !== 'claude') return null
+  let i = e.workspaceId ? reviewLaunches.findIndex((r) => sameWorkspace(r.workspaceId, e.workspaceId!)) : -1
+  // Workspace ids can differ in form between the plugin API and the hook; one pending launch is unambiguous.
+  if (i < 0 && reviewLaunches.length === 1) i = 0
+  return i < 0 ? null : reviewLaunches.splice(i, 1)[0].flags
+}
+
+export function buildReviewPrompt(t: Ticket, vaultPath: string, maxRounds: number): string {
+  const k = t.key
+  const head = `You are the reviewer for ticket ${k}: ${t.title} (round ${t.review.round} of ${maxRounds}). Review the work; do not change any file.`
+  const where = t.pack
+    ? `The task spec is ${t.notePath ? join(vaultPath, t.notePath) : 'in its note'}: check its exit criteria and blast_radius.`
+    : `The ticket note is ${t.notePath ? join(vaultPath, t.notePath) : '(none)'}: check the objective and acceptance criteria.`
+  const repos = reposMarkdown(t)
+  const body = [
+    where,
+    ...(t.summary ? ['', 'What the agent says it did:', t.summary] : []),
+    ...(repos ? ['', 'Repos (look at their diffs and PRs):', repos] : ['', 'No repo: the work is notes in the vault; read what it wrote.'])
+  ].join('\n')
+  const tail = [
+    '',
+    `When done, call the ticket-board MCP tool submit_review with key="${k}", verdict "approved" or "changes_requested", and findings:`,
+    'what you checked and, for changes, exactly what to fix. Then stop. Use get_ticket for the full ticket.'
+  ].join('\n')
+  return [fit(head, 400, k), '', fit(body, 3400 - Math.min(head.length, 400) - tail.length, k), tail].join('\n')
+}
+
+/** Starts the automated reviewer in the ticket's workspace (its primary worktree, or the vault). */
+export async function startReview(ctx: Ctx, ticketId: string): Promise<Ticket> {
+  const claim = await ctx.store.editTicket(
+    (t) => t.id === ticketId,
+    async (t, board) => {
+      if (isActive(t.run)) return null
+      const workspaceId =
+        t.run?.workspaceId || t.repos.find((r) => r.role === 'primary')?.workspaceId || (!t.project && !t.pack?.repoPath ? await vaultWorkspace(ctx, board) : null)
+      if (!workspaceId) fail(`${t.key} has no worktree to review yet: start its agent first`, 'conflict')
+      const r = board.reviewer
+      t.review = { ...t.review, round: t.review.round + 1, verdict: null, findings: null }
+      const now = Date.now()
+      t.run = { role: 'review', agent: r.agent, workspaceId, terminalId: null, state: 'starting', startedAt: now, stateAt: now, endedAt: null }
+      t.comments.push(systemComment(`AI review round ${t.review.round} started: ${r.agent}${r.agent === 'claude' ? ` ${r.model}, effort ${r.effort}` : ''}.`))
+      return { workspaceId, r, key: t.key, prompt: buildReviewPrompt(t, board.vaultPath, r.maxRounds) }
+    }
+  )
+  if (!claim) return ticketById(ctx, ticketId)
+  let terminalId: string | null = null
+  let error = ''
+  try {
+    if (claim.r.agent === 'claude') reviewLaunches.push({ workspaceId: claim.workspaceId, flags: `--model ${sh(claim.r.model)} --effort ${sh(claim.r.effort)}`, at: Date.now() })
+    terminalId = (await ctx.orca.host.call('agent.launch', { workspaceId: claim.workspaceId, agent: claim.r.agent, prompt: claim.prompt })).terminalId
+  } catch (e) {
+    error = e instanceof Error ? e.message : String(e)
+  }
+  return ctx.store.editTicket(
+    (t) => t.id === ticketId,
+    (t, board, tickets) => {
+      if (t.run?.role !== 'review') return t
+      t.run.stateAt = Date.now()
+      if (terminalId) t.run.terminalId = terminalId
+      else {
+        Object.assign(t.run, { state: 'error', error, endedAt: Date.now() })
+        t.comments.push(systemComment(`Could not start the reviewer: ${error}. Review it yourself.`))
+        moveToReview(board, tickets, t)
+      }
+      return t
+    }
+  )
+}
+
+/** After a verdict, or a person's decision: approved → Done (dependents may auto-start); changes → back to work. */
+export async function settleReview(ctx: Ctx, ticketId: string, next: 'done' | 'rework' | 'person'): Promise<void> {
+  if (next === 'rework') await startRun(ctx, ticketId, { rework: true })
+  if (next === 'done') {
+    const key = (await ticketById(ctx, ticketId)).key
+    await autoStartDependents(ctx, key)
+  }
+  if (next === 'person') {
+    const t = await ticketById(ctx, ticketId)
+    await notify(ctx, `${t.key} needs your review`, t.title)
+  }
+}
+
+/** Board option: a ticket reached Done → start each dependent waiting in the stage before the agent stage, now unblocked. */
+export async function autoStartDependents(ctx: Ctx, key: string): Promise<void> {
+  const ready = await ctx.store.editTicket(
+    (t) => t.key === key,
+    (_t, board, tickets) => {
+      if (!board.autoStart) return []
+      const trigger = board.stages.findIndex((s) => s.triggersAgent)
+      const waitingStage = board.stages[trigger - 1]
+      if (trigger < 1 || !waitingStage) return []
+      return tickets
+        .filter((d) => d.dependsOn.includes(key) && d.stageId === waitingStage.id && !isActive(d.run) && blockedBy(board, tickets, d).length === 0)
+        .map((d) => ({ id: d.id, stageId: board.stages[trigger].id }))
+    }
+  )
+  for (const r of ready) {
+    try {
+      await ctx.store.editTicket(
+        (t) => t.id === r.id,
+        (t, _board, tickets) => {
+          t.stageId = r.stageId
+          placeInColumn(tickets, t)
+          t.comments.push(systemComment(`Started automatically: ${key} is done.`))
+        }
+      )
+      await startRun(ctx, r.id)
+    } catch (e) {
+      ctx.orca.log(`auto-start ${r.id} failed: ${e}`)
+    }
+  }
 }
 
 export async function onWorkspaceRemoved(ctx: Ctx, e: PluginEvents['workspace.removed']): Promise<void> {

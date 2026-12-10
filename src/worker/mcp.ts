@@ -2,8 +2,8 @@
 // on 127.0.0.1 only. No sessions, no SSE: every reply is application/json.
 import { createServer, type Server } from 'node:http'
 import type { Board, TaskItem, TaskStatus, Ticket } from '../protocol'
-import { fail, newId, text } from './store'
-import { moveToReview, slug, systemComment, type Ctx } from './runs'
+import { fail, newId, placeInColumn, text } from './store'
+import { afterWork, moveToReview, settleReview, slug, startReview, systemComment, type Ctx } from './runs'
 import { addLink, findProject, LINK_KINDS, linkFrom, repoOf, reposMarkdown, upsertRepo, worktreeOf } from './repos'
 
 const VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
@@ -60,6 +60,14 @@ export const TOOLS = [
     inputSchema: obj(
       { repo: { type: 'string', description: 'Repo name or path from list_repos' }, reason: { type: 'string', maxLength: 1000, description: 'Which part of the ticket needs code in this repo' } },
       ['repo', 'reason']
+    )
+  },
+  {
+    name: 'submit_review',
+    description: 'Reviewer only: your verdict on the ticket. approved → Done; changes_requested → the agent reworks it with your findings.',
+    inputSchema: obj(
+      { verdict: { type: 'string', enum: ['approved', 'changes_requested'] }, findings: { type: 'string', maxLength: 20000, description: 'What you checked; for changes, exactly what to fix' } },
+      ['verdict', 'findings']
     )
   },
   {
@@ -192,16 +200,52 @@ async function callTool(ctx: Ctx, name: string, args: Args): Promise<string> {
     }
     case 'complete_ticket': {
       const summary = text(args.summary, 'summary', 20000)
-      const title = await edit((t, board, tickets) => {
+      const done = await edit((t, board, tickets) => {
+        if (t.run?.role === 'review') fail('You are the reviewer: call submit_review instead')
         t.summary = summary
         t.summaryAt = Date.now()
         if (t.run && !t.run.endedAt) Object.assign(t.run, { state: 'done', stateAt: Date.now() })
-        moveToReview(board, tickets, t)
         t.comments.push(systemComment('Agent completed the ticket.'))
-        return t.title
+        return { id: t.id, title: t.title, next: afterWork(board, tickets, t) }
       })
-      ctx.orca.host.call('notifications.show', { title: `${k} is ready for review`, body: title }).catch(() => {})
-      return 'ok'
+      if (done.next === 'auto-review') await startReview(ctx, done.id)
+      else ctx.orca.host.call('notifications.show', { title: `${k} is ready for review`, body: done.title }).catch(() => {})
+      return done.next === 'auto-review' ? 'ok: an automated reviewer checks it now' : 'ok'
+    }
+    case 'submit_review': {
+      const verdict = args.verdict === 'approved' || args.verdict === 'changes_requested' ? args.verdict : fail('verdict must be approved or changes_requested')
+      const findings = text(args.findings, 'findings', 20000)
+      const r = await edit((t, board, tickets) => {
+        if (t.run?.role !== 'review' || t.run.endedAt || !['starting', 'working', 'blocked', 'waiting'].includes(t.run.state))
+          fail(`${k} has no automated review running; only its reviewer calls submit_review`, 'conflict')
+        const reviewer = t.run.agent
+        Object.assign(t.run, { state: 'done', stateAt: Date.now() })
+        t.review = { ...t.review, verdict, findings }
+        t.comments.push({ id: newId('c_'), author: { kind: 'agent', agent: reviewer }, markdown: `**Review round ${t.review.round}: ${verdict === 'approved' ? 'approved' : 'changes requested'}**\n\n${findings}`, at: Date.now() })
+        if (verdict === 'approved') {
+          t.review = { ...t.review, approvedBy: { kind: 'agent', agent: reviewer }, approvedAt: Date.now() }
+          const done = board.stages.find((s) => s.isDone)
+          if (done) {
+            t.stageId = done.id
+            placeInColumn(tickets, t)
+          }
+          return 'done' as const
+        }
+        if (t.review.round >= board.reviewer.maxRounds) {
+          t.comments.push(systemComment(`No approval after ${t.review.round} review rounds. A person decides.`))
+          moveToReview(board, tickets, t)
+          return 'person' as const
+        }
+        const work = board.stages.find((s) => s.triggersAgent)
+        if (work) {
+          t.stageId = work.id
+          placeInColumn(tickets, t)
+        }
+        return 'rework' as const
+      })
+      const t = await find()
+      await settleReview(ctx, t.id, r)
+      return r === 'done' ? 'Recorded: approved, the ticket is Done.' : r === 'rework' ? 'Recorded: the agent gets your findings and reworks it.' : 'Recorded: a person decides now.'
     }
   }
   fail(`Unknown tool ${name}`)

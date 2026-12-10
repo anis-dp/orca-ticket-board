@@ -63,11 +63,13 @@ export async function adoptSession(ctx: Ctx, input: { boardId: string; workspace
       repoMode: project ? 'manual' : 'none',
       pack: null,
       labels: [],
+      approval: null,
+      review: { round: 0, verdict: null, findings: null, approvedBy: null, approvedAt: null },
       dependsOn: [],
       repos: project ? [{ name: project, projectId: row.projectId ?? null, role: 'primary', workspaceId, path: row.path, branch: row.branch, links: [], addedBy: { kind: 'person' } }] : [],
       title: row.name, description: `Session \`${row.name}\`${row.branch ? ` on branch \`${row.branch}\`` : ''}.`,
       stageId: input.stageId, priority: 'none', agent: agent?.agent ?? null, position: 0, createdAt: now, updatedAt: now,
-      run: { agent: agent?.agent ?? board.defaultAgent, workspaceId, terminalId: agent?.terminalId ?? null, state: RUN_FROM[row.status?.state ?? 'inactive'], startedAt: now, stateAt: now, endedAt: null },
+      run: { role: 'work', agent: agent?.agent ?? board.defaultAgent, workspaceId, terminalId: agent?.terminalId ?? null, state: RUN_FROM[row.status?.state ?? 'inactive'], startedAt: now, stateAt: now, endedAt: null },
       comments: [{ id: newId('c_'), author: { kind: 'system' }, markdown: `Linked to session \`${row.name}\`.`, at: now }],
       tasks: [], questions: [], summary: null
     }

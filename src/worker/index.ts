@@ -5,9 +5,9 @@ import { mkdir } from 'node:fs/promises'
 import type { Server } from 'node:http'
 import { isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { LABEL_COLORS, MCP_PORT, type Board, type BoardLabel, type BoardSnapshot, type LabelColor, type Overview, type Priority, type RepoMode, type Stage, type Ticket } from '../protocol'
-import { createStore, fail, newId, placeInColumn, text } from './store'
-import { AGENTS, isActive, listProjects, onAgentStatus, onWorkspaceRemoved, openRun, resolveTarget, startRun, systemComment, typeToAgent, vaultWorkspace, type Ctx } from './runs'
+import { LABEL_COLORS, MCP_PORT, type ApprovalMode, type Board, type BoardLabel, type BoardSnapshot, type LabelColor, type Overview, type Priority, type RepoMode, type Stage, type Ticket } from '../protocol'
+import { createStore, fail, newId, noReview, placeInColumn, text } from './store'
+import { AGENTS, takeReviewFlags, approvalOf, autoStartDependents, isActive, listProjects, onAgentStatus, onWorkspaceRemoved, openRun, resolveTarget, settleReview, startReview, startRun, systemComment, typeToAgent, vaultWorkspace, type Ctx } from './runs'
 import { startMcpServer } from './mcp'
 import { adoptSession, openBoard, sessionsFor } from './sessions'
 import { nextKey, TICKETS_DIR } from './vault'
@@ -21,6 +21,8 @@ let server: Server | null = null
 const watchers = new Map<string, { path: string; watchers: FSWatcher[] }>()
 
 const agentId = (v: unknown) => text(v, 'agent', 40)
+const approval = (v: unknown): ApprovalMode | null => (v === null ? null : v === 'hitl' || v === 'auto' ? v : fail('approval must be hitl, auto or null'))
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 const priority = (v: unknown): Priority => (PRIORITIES.includes(v as Priority) ? (v as Priority) : fail(`priority must be one of ${PRIORITIES.join(', ')}`))
 
 function labelsFrom(v: unknown): BoardLabel[] {
@@ -52,7 +54,8 @@ function stagesFrom(v: unknown): Stage[] {
     name: text(s?.name, `stages[${i}].name`, 60),
     ...(s?.triggersAgent ? { triggersAgent: true } : {}),
     ...(s?.isReview ? { isReview: true } : {}),
-    ...(s?.isDone ? { isDone: true } : {})
+    ...(s?.isDone ? { isDone: true } : {}),
+    ...(s?.isAutoReview ? { isAutoReview: true } : {})
   }))
   if (new Set(stages.map((s) => s.id)).size !== stages.length) fail('stage ids must be unique')
   return stages
@@ -163,6 +166,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (patch.projectId !== undefined) board.projectId = patch.projectId === null ? null : text(patch.projectId, 'projectId', 200)
       if (patch.showPacks !== undefined) board.showPacks = patch.showPacks === true
       if (patch.autoStart !== undefined) board.autoStart = patch.autoStart === true
+      if (patch.defaultApproval !== undefined) board.defaultApproval = approval(patch.defaultApproval) ?? 'hitl'
+      if (patch.reviewer !== undefined) {
+        const r = patch.reviewer
+        const maxRounds = Number(r?.maxRounds)
+        if (!Number.isInteger(maxRounds) || maxRounds < 1 || maxRounds > 5) fail('reviewer.maxRounds must be 1 to 5')
+        board.reviewer = {
+          agent: agentId(r.agent),
+          model: text(r.model, 'reviewer.model', 80),
+          effort: EFFORTS.includes(r.effort) ? r.effort : fail(`reviewer.effort must be one of ${EFFORTS.join(', ')}`),
+          maxRounds
+        }
+      }
       if (patch.labels !== undefined) {
         board.labels = labelsFrom(patch.labels)
         // A removed label leaves every ticket that had it.
@@ -215,6 +230,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         repos: [],
         pack: null,
         labels: input.labels === undefined ? [] : ticketLabels(board, input.labels),
+        approval: input.approval === undefined ? null : approval(input.approval),
+        review: noReview(),
         dependsOn: [],
         notePath: null,
         title,
@@ -247,6 +264,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (patch.priority !== undefined) t.priority = priority(patch.priority)
       if (patch.agent !== undefined) t.agent = patch.agent ? agentId(patch.agent) : null
       if (patch.labels !== undefined) t.labels = ticketLabels(board, patch.labels)
+      if (patch.approval !== undefined) t.approval = approval(patch.approval)
       return t
     })
   )
@@ -261,42 +279,51 @@ export default function activate(orca: OrcaWorkerApi): void {
         await resolveTarget(ctx, board, t) // refuses the move when the agent has nowhere to run
       }
       const finishing = !!stage.isDone && t.stageId !== stage.id
+      // Dragging into AI Review starts the reviewer, as the agent finishing would.
+      const reviewing = !!stage.isAutoReview && t.stageId !== stage.id && !isActive(t.run)
+      if (finishing && t.review.verdict !== 'approved') {
+        // Done by hand is a person's approval (hitl), or a person overriding the automated review (auto).
+        t.review = { ...t.review, verdict: 'approved', approvedBy: { kind: 'person' }, approvedAt: Date.now() }
+        if (approvalOf(board, t) === 'auto') t.comments.push(systemComment('Moved to Done by a person, skipping the automated review.'))
+      }
       t.stageId = stage.id
       placeInColumn(tickets, t, typeof position === 'number' ? position : undefined)
-      return { ticket: t, entering, finishing }
+      return { ticket: t, entering, finishing, reviewing }
     })
-    const moved = start.entering ? await startRun(ctx, start.ticket.id, { force: force === true }) : start.ticket
-    if (start.finishing) await autoStartDependents(start.ticket.key)
+    let moved = start.entering ? await startRun(ctx, start.ticket.id, { force: force === true }) : start.ticket
+    if (start.reviewing) moved = await startReview(ctx, start.ticket.id)
+    if (start.finishing) await autoStartDependents(ctx, start.ticket.key)
     return moved
   })
 
-  /** Board option: a ticket reached Done → start each dependent waiting in the stage before the agent stage, now unblocked. */
-  async function autoStartDependents(key: string) {
-    const ready = await store.editTicket(
-      (t) => t.key === key,
-      (_t, board, tickets) => {
-        if (!board.autoStart) return []
-        const trigger = board.stages.findIndex((s) => s.triggersAgent)
-        const waitingStage = board.stages[trigger - 1]
-        if (trigger < 1 || !waitingStage) return []
-        return dependents(tickets, key)
-          .filter((d) => d.stageId === waitingStage.id && !isActive(d.run) && blockedBy(board, tickets, d).length === 0)
-          .map((d) => ({ id: d.id, stageId: board.stages[trigger].id }))
-      }
-    )
-    for (const r of ready) {
-      try {
-        await store.editTicket(byId(r.id), (t, _board, tickets) => {
-          t.stageId = r.stageId
-          placeInColumn(tickets, t)
-          t.comments.push(systemComment(`Started automatically: ${key} is done.`))
-        })
-        await startRun(ctx, r.id)
-      } catch (e) {
-        orca.log(`auto-start ${r.id} failed: ${e}`)
-      }
-    }
-  }
+  orca.panels.handle('ticket.approve', async ({ ticketId }) => {
+    const t = await store.editTicket(byId(ticketId), (t, board, tickets) => {
+      const done = board.stages.find((s) => s.isDone) ?? fail('This board has no Done stage', 'conflict')
+      if (isActive(t.run)) fail(`${t.key} still has a running agent`, 'conflict')
+      t.review = { ...t.review, verdict: 'approved', approvedBy: { kind: 'person' }, approvedAt: Date.now() }
+      t.comments.push(systemComment('Approved.'))
+      t.stageId = done.id
+      placeInColumn(tickets, t)
+      return t
+    })
+    await settleReview(ctx, t.id, 'done')
+    return t
+  })
+
+  orca.panels.handle('ticket.requestChanges', async ({ ticketId, markdown }) => {
+    const md = text(markdown, 'markdown', 20000)
+    const t = await store.editTicket(byId(ticketId), (t, board, tickets) => {
+      const work = board.stages.find((s) => s.triggersAgent) ?? fail('This board has no agent stage', 'conflict')
+      if (isActive(t.run)) fail(`${t.key} still has a running agent`, 'conflict')
+      t.review = { ...t.review, verdict: 'changes_requested', findings: md, approvedBy: null, approvedAt: null }
+      t.comments.push({ id: newId('c_'), author: { kind: 'person' }, markdown: `Changes requested: ${md}`, at: Date.now() })
+      t.stageId = work.id
+      placeInColumn(tickets, t)
+      return t
+    })
+    await settleReview(ctx, t.id, 'rework')
+    return (await store.load(t.boardId)).tickets.find((x) => x.id === t.id) ?? t
+  })
 
   orca.panels.handle('ticket.delete', async ({ ticketId }) => {
     await store.editTicket(byId(ticketId), (t, _board, tickets) => {
@@ -417,6 +444,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     await sessionsChanged()
   })
   orca.events.on('workspace.created', sessionsChanged)
+
+  // The automated reviewer runs the model and effort the board names (see takeReviewFlags).
+  orca.hooks.on('agent.launch.before', (event, next) => {
+    const flags = takeReviewFlags(event)
+    return flags ? next({ ...event, command: `${event.command} ${flags}` }) : next(event)
+  })
 
   // Tests set TICKET_BOARD_MCP_PORT=0 to get a free port; Orca's worker env never has it.
   const port = process.env.TICKET_BOARD_MCP_PORT ? Number(process.env.TICKET_BOARD_MCP_PORT) : MCP_PORT
