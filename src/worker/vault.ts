@@ -170,7 +170,7 @@ const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').repla
 
 /** What a note defines. Merged over the runtime ticket by key (store.ts). */
 export type NoteDef = Pick<Ticket, 'key' | 'title' | 'description' | 'stageId' | 'project' | 'repoMode' | 'pack' | 'dependsOn' | 'summary' | 'notePath'> &
-  Partial<Pick<Ticket, 'priority' | 'agent' | 'repos'>> & { createdAt: number } // pack tasks keep these in runtime
+  Partial<Pick<Ticket, 'priority' | 'agent' | 'repos' | 'labels'>> & { createdAt: number } // pack tasks keep these in runtime
 
 const exists = (p: string) => stat(p).then(() => true, () => false)
 
@@ -205,6 +205,7 @@ export async function readNotes(board: Board): Promise<NoteDef[]> {
         repoMode: REPO_MODES.includes(repoMode) ? repoMode : project ? 'manual' : 'none',
         repos: reposOf(valueOf(blocks, 'repos')),
         pack: null,
+        labels: list(valueOf(blocks, 'labels')),
         dependsOn: list(valueOf(blocks, 'depends_on')).map((x) => x.toUpperCase()),
         createdAt: info.birthtimeMs || info.mtimeMs
       })
@@ -233,6 +234,7 @@ export async function writeNote(board: Board, t: Ticket): Promise<void> {
   setBlock(blocks, scalar('board_stage', t.stageId), 'status')
   setBlock(blocks, scalar('priority', t.priority), 'board_stage')
   setBlock(blocks, scalar('agent', t.agent ?? ''), 'priority')
+  setBlock(blocks, flow('labels', t.labels), 'priority')
   setBlock(blocks, scalar('repo_mode', t.repoMode), 'depends_on')
   if (t.project) setBlock(blocks, scalar('project', t.project), 'repo_mode')
   else if (blocks.some((b) => b.key === 'project')) blocks.splice(blocks.findIndex((b) => b.key === 'project'), 1)
@@ -262,7 +264,7 @@ function newBlocks(t: Ticket, folder: string, letter: string, slug: string): Blo
     scalar('status', ''),
     scalar('board_stage', ''),
     scalar('priority', t.priority),
-    flow('labels', []),
+    flow('labels', t.labels),
     flow('depends_on', []),
     scalar('repo_mode', t.repoMode),
     ...(t.project ? [scalar('project', t.project)] : []),

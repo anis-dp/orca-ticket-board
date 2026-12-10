@@ -69,7 +69,8 @@ export function buildPrompt(ticket: Ticket, vaultPath?: string): string {
   ].join('\n')
   const repos = reposMarkdown(ticket)
   const spec = pack ? 'The task note above is the spec; read it first.' : ticket.description || '(no description)'
-  const body = [spec, ...(repos ? ['', 'Repos:', repos] : []), ...(comments ? ['', 'Comments so far:', comments] : [])].join('\n')
+  const labels = ticket.labels.length ? [`Labels: ${ticket.labels.join(', ')}`, ''] : []
+  const body = [...labels, spec, ...(repos ? ['', 'Repos:', repos] : []), ...(comments ? ['', 'Comments so far:', comments] : [])].join('\n')
   // Instructions always survive; a long description/comment list is cut and get_ticket has the rest.
   return [fit(head, 600, k), '', fit(body, TEXT_MAX - Math.min(head.length, 600) - tail.length - 3, k), tail].join('\n')
 }

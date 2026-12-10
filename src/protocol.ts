@@ -27,6 +27,8 @@ export interface Board {
   vaultPath: string
   /** Key prefix per project folder ('data-manager' → 'DM') and per pack ('pack:<project>/<initiative>'). */
   prefixes: Record<string, string>
+  /** Free labels and their colors. Project, initiative and lane chips are derived, not labels. */
+  labels: BoardLabel[]
   /** Show active TechLead packs (projects/<p>/initiatives/<i>/3. tasks/) on the board. */
   showPacks: boolean
   defaultAgent: AgentKind
@@ -35,6 +37,13 @@ export interface Board {
 }
 
 export type Priority = 'none' | 'low' | 'medium' | 'high' | 'urgent'
+
+export const LABEL_COLORS = ['gray', 'red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple'] as const
+export type LabelColor = (typeof LABEL_COLORS)[number]
+export interface BoardLabel {
+  name: string // unique on the board, ≤ 40 chars
+  color: LabelColor
+}
 
 export type RunState = 'starting' | 'working' | 'blocked' | 'waiting' | 'done' | 'error'
 
@@ -128,6 +137,8 @@ export interface Ticket {
   repoMode: RepoMode
   /** Set for TechLead pack tasks: the board only changes their status, letter and ## Outcome. */
   pack: PackInfo | null
+  /** Label names (note frontmatter `labels:`; runtime only for pack tasks). */
+  labels: string[]
   /** Keys of tickets this one depends on (gating comes in P5). */
   dependsOn: string[]
   /** Primary + linked repos with their worktrees and links (note frontmatter `repos:`). */
@@ -194,7 +205,7 @@ declare module 'orca' {
     'board.create': { input: { name: string; keyPrefix: string }; output: BoardSnapshot }
     'board.get': { input: { boardId: string }; output: BoardSnapshot }
     'board.update': {
-      input: { boardId: string; patch: Partial<Pick<Board, 'name' | 'projectId' | 'vaultPath' | 'showPacks' | 'defaultAgent' | 'stages'>> }
+      input: { boardId: string; patch: Partial<Pick<Board, 'name' | 'projectId' | 'vaultPath' | 'showPacks' | 'labels' | 'defaultAgent' | 'stages'>> }
       output: BoardSnapshot
     }
     /** Orca projects (git repos) to pick from for board.projectId. */
@@ -202,11 +213,11 @@ declare module 'orca' {
 
     'ticket.create': {
       /** project: null = none; undefined with repoMode 'default' = the board's default project. */
-      input: { boardId: string; title: string; description?: string; stageId?: string; priority?: Priority; agent?: AgentKind | null; project?: string | null; repoMode?: RepoMode }
+      input: { boardId: string; title: string; description?: string; stageId?: string; priority?: Priority; agent?: AgentKind | null; project?: string | null; repoMode?: RepoMode; labels?: string[] }
       output: Ticket
     }
     'ticket.update': {
-      input: { ticketId: string; patch: Partial<Pick<Ticket, 'title' | 'description' | 'priority' | 'agent'>> }
+      input: { ticketId: string; patch: Partial<Pick<Ticket, 'title' | 'description' | 'priority' | 'agent' | 'labels'>> }
       output: Ticket
     }
     /** Move (and reorder). Entering a triggersAgent stage starts the agent. */

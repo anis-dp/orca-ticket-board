@@ -68,6 +68,7 @@ export function createStore(storage: Storage, onChange: (boardId: string, ticket
       b.vaultPath ??= defaultVaultPath()
       b.prefixes ??= {}
       b.showPacks ??= true
+      b.labels ??= []
     }
     return b
   }
@@ -88,7 +89,7 @@ export function createStore(storage: Storage, onChange: (boardId: string, ticket
       const t: Ticket = known
         ? { ...known, ...def }
         : // A stable id from the key: a note read twice before anything is saved is still one ticket.
-          { id: `t_${n.key.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`, boardId: b.id, position: 0, createdAt, updatedAt: createdAt, priority: 'none', agent: null, repos: [], run: null, comments: [], tasks: [], questions: [], ...def }
+          { id: `t_${n.key.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`, boardId: b.id, position: 0, createdAt, updatedAt: createdAt, priority: 'none', agent: null, repos: [], labels: [], run: null, comments: [], tasks: [], questions: [], ...def }
       if (!known) fresh.push(t)
       return t
     })
@@ -166,6 +167,7 @@ export function createStore(storage: Storage, onChange: (boardId: string, ticket
         vaultPath: defaultVaultPath(),
         prefixes: {},
         showPacks: true,
+        labels: [],
         defaultAgent,
         stages: defaultStages(),
         createdAt: Date.now()

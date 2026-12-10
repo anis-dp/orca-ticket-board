@@ -5,7 +5,7 @@ import { mkdir } from 'node:fs/promises'
 import type { Server } from 'node:http'
 import { isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { MCP_PORT, type Board, type BoardSnapshot, type Overview, type Priority, type RepoMode, type Stage, type Ticket } from '../protocol'
+import { LABEL_COLORS, MCP_PORT, type Board, type BoardLabel, type BoardSnapshot, type LabelColor, type Overview, type Priority, type RepoMode, type Stage, type Ticket } from '../protocol'
 import { createStore, fail, newId, placeInColumn, text } from './store'
 import { AGENTS, isActive, listProjects, onAgentStatus, onWorkspaceRemoved, openRun, resolveTarget, startRun, typeToAgent, vaultWorkspace, type Ctx } from './runs'
 import { startMcpServer } from './mcp'
@@ -21,6 +21,28 @@ const watchers = new Map<string, { path: string; watchers: FSWatcher[] }>()
 
 const agentId = (v: unknown) => text(v, 'agent', 40)
 const priority = (v: unknown): Priority => (PRIORITIES.includes(v as Priority) ? (v as Priority) : fail(`priority must be one of ${PRIORITIES.join(', ')}`))
+
+function labelsFrom(v: unknown): BoardLabel[] {
+  if (!Array.isArray(v) || v.length > 50) fail('labels must be at most 50')
+  const labels = v.map((l: Record<string, unknown>, i) => ({
+    name: text(l?.name, `labels[${i}].name`, 40),
+    color: LABEL_COLORS.includes(l?.color as LabelColor) ? (l.color as LabelColor) : fail(`labels[${i}].color must be one of ${LABEL_COLORS.join(', ')}`)
+  }))
+  if (new Set(labels.map((l) => l.name.toLowerCase())).size !== labels.length) fail('label names must be unique')
+  return labels
+}
+
+/** A ticket's label names: trimmed, unique; names the board doesn't have yet are added to it (gray). */
+function ticketLabels(board: Board, v: unknown): string[] {
+  if (!Array.isArray(v) || v.length > 20) fail('labels must be an array of at most 20 names')
+  const names = [...new Set(v.map((x, i) => text(x, `labels[${i}]`, 40)))]
+  for (const name of names)
+    if (!board.labels.some((l) => l.name.toLowerCase() === name.toLowerCase())) {
+      if (board.labels.length >= 50) fail('The board already has 50 labels')
+      board.labels.push({ name, color: 'gray' })
+    }
+  return names.map((n) => board.labels.find((l) => l.name.toLowerCase() === n.toLowerCase())!.name)
+}
 
 function stagesFrom(v: unknown): Stage[] {
   if (!Array.isArray(v) || !v.length || v.length > 20) fail('stages must be 1 to 20 columns')
@@ -139,6 +161,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (patch.name !== undefined) board.name = text(patch.name, 'name', 80)
       if (patch.projectId !== undefined) board.projectId = patch.projectId === null ? null : text(patch.projectId, 'projectId', 200)
       if (patch.showPacks !== undefined) board.showPacks = patch.showPacks === true
+      if (patch.labels !== undefined) {
+        board.labels = labelsFrom(patch.labels)
+        // A removed label leaves every ticket that had it.
+        const keep = new Set(board.labels.map((l) => l.name))
+        for (const t of tickets) t.labels = t.labels.filter((l) => keep.has(l))
+      }
       if (patch.vaultPath !== undefined) {
         const path = text(patch.vaultPath, 'vaultPath', 1000)
         if (!isAbsolute(path)) fail('vaultPath must be an absolute path')
@@ -184,6 +212,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         repoMode,
         repos: [],
         pack: null,
+        labels: input.labels === undefined ? [] : ticketLabels(board, input.labels),
         dependsOn: [],
         notePath: null,
         title,
@@ -207,12 +236,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('ticket.update', ({ ticketId, patch }) =>
-    store.editTicket(byId(ticketId), (t) => {
+    store.editTicket(byId(ticketId), (t, board) => {
       if (t.pack && (patch.title !== undefined || patch.description !== undefined)) fail(`${t.key} is a TechLead task: edit its note in the vault`, 'conflict')
       if (patch.title !== undefined) t.title = text(patch.title, 'title', 300)
       if (patch.description !== undefined) t.description = text(patch.description, 'description', 50000, true)
       if (patch.priority !== undefined) t.priority = priority(patch.priority)
       if (patch.agent !== undefined) t.agent = patch.agent ? agentId(patch.agent) : null
+      if (patch.labels !== undefined) t.labels = ticketLabels(board, patch.labels)
       return t
     })
   )

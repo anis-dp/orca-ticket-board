@@ -1,6 +1,6 @@
 // The board editor for *.board files. The file only points at a board ({"board":"b_…"}); the
 // board itself lives in the worker, reached through orca.plugin.request (see src/protocol.ts).
-import type { AgentKind, Board, BoardFile, BoardSnapshot, Priority, Question, RepoLinkKind, RunState, Stage, Ticket } from '../protocol'
+import { LABEL_COLORS, type AgentKind, type Board, type BoardFile, type BoardLabel, type BoardSnapshot, type LabelColor, type Priority, type Question, type RepoLinkKind, type RunState, type Stage, type Ticket } from '../protocol'
 import { renderMarkdown } from './markdown'
 
 // ── tiny DOM helpers (text children are text nodes: never parsed as HTML) ──────────────────
@@ -101,6 +101,41 @@ const doc = await orca.document!.session<BoardFile>({
 doc.onReplace(() => void load())
 
 const byStage = (stageId: string) => snap!.tickets.filter((t) => t.stageId === stageId).sort((a, b) => a.position - b.position)
+
+// ── filters (per viewer, per board, in localStorage) ──────────────────────────────────────
+const ALL = ''
+const NONE = '\u0000none'
+type Filters = { project: string; label: string; initiative: string }
+let filters: Filters = { project: ALL, label: ALL, initiative: ALL }
+const filterKey = () => `ticket-board.filters.${snap?.board.id}`
+function loadFilters() {
+  try {
+    filters = { ...filters, ...JSON.parse(localStorage.getItem(filterKey()) ?? '{}') }
+  } catch {
+    // private window or blocked storage: filters just don't persist
+  }
+}
+function saveFilters() {
+  try {
+    localStorage.setItem(filterKey(), JSON.stringify(filters))
+  } catch {
+    // see loadFilters
+  }
+}
+const projectsOf = (t: Ticket) => [...new Set([t.project, ...t.repos.map((r) => r.name)].filter((x): x is string => !!x))]
+function visible(t: Ticket): boolean {
+  const { project, label, initiative } = filters
+  const ps = projectsOf(t)
+  if (project && !(project === NONE ? ps.length === 0 : ps.includes(project))) return false
+  if (label && !(label === NONE ? t.labels.length === 0 : t.labels.includes(label))) return false
+  if (initiative && !(initiative === NONE ? !t.pack : t.pack?.initiative === initiative)) return false
+  return true
+}
+const shown = (stageId: string) => byStage(stageId).filter(visible)
+const filtering = () => !!(filters.project || filters.label || filters.initiative)
+
+const labelColor = (name: string): LabelColor => snap?.board.labels.find((l) => l.name === name)?.color ?? 'gray'
+const labelChip = (name: string) => h('span', { class: `label lbl-${labelColor(name)}` }, name)
 const agentOf = (t: Ticket): AgentKind => t.agent ?? snap!.board.defaultAgent
 const needsYou = (t: Ticket) => t.run?.state === 'blocked' || t.run?.state === 'waiting' || t.questions.some((q) => q.status === 'open')
 
@@ -121,7 +156,12 @@ async function load() {
   const id = doc.value.board
   if (!id) return renderCreate()
   try {
-    setSnap(await orca.plugin.request('board.get', { boardId: id }), true)
+    const next = await orca.plugin.request('board.get', { boardId: id })
+    if (snap?.board.id !== next.board.id) {
+      snap = next
+      loadFilters()
+    }
+    setSnap(next, true)
   } catch (e) {
     renderCreate(`This file points at board ${id}, which is not on this machine (${errorText(e)}). Boards are stored per machine in v1.`)
   }
@@ -205,21 +245,49 @@ function renderBoard() {
     { class: 'topbar' },
     h('h1', {}, board.name),
     h('span', { class: 'chip mono' }, board.keyPrefix),
-    h('span', { class: 'muted' }, `${snap.tickets.length} tickets`),
+    h('span', { class: 'muted' }, filtering() ? `${snap.tickets.filter(visible).length} of ${snap.tickets.length} tickets` : `${snap.tickets.length} tickets`),
     h('span', { class: 'grow' }),
     h('button', { class: 'primary', onclick: () => openCreateDialog() }, '+ New ticket'),
     h('button', { 'aria-label': 'Board settings', onclick: () => openSettings() }, 'Settings')
   )
-  const banner = board.projectId
-    ? null
-    : h('div', { class: 'banner', role: 'note' }, h('span', {}, 'Pick an Orca project in board settings before agents can start.'), h('button', { onclick: () => openSettings() }, 'Open settings'))
-  const columns = h('div', { class: 'columns' }, ...(snap.sessions?.length ? [renderSessions()] : []), ...board.stages.map(renderColumn))
-  app.replaceChildren(header, ...(banner ? [banner] : []), columns)
+  const columns = h('div', { class: 'columns' }, ...(snap.sessions?.length && !filtering() ? [renderSessions()] : []), ...board.stages.map(renderColumn))
+  app.replaceChildren(header, renderFilters(), columns)
   columns.scrollLeft = scrollLeft
 }
 
+function renderFilters() {
+  const t = snap!.tickets
+  const projects = [...new Set(t.flatMap(projectsOf))].sort()
+  const labels = [...new Set([...snap!.board.labels.map((l) => l.name), ...t.flatMap((x) => x.labels)])].sort()
+  const initiatives = [...new Set(t.map((x) => x.pack?.initiative).filter((x): x is string => !!x))].sort()
+  const pick = (key: keyof Filters, label: string, values: string[], none: string) =>
+    select(label, filters[key], [[ALL, 'All'], [NONE, none], ...values.map((v): [string, string] => [v, v])], (v) => {
+      filters = { ...filters, [key]: v }
+      saveFilters()
+      renderBoard()
+    })
+  return h(
+    'div',
+    { class: 'filters row' },
+    pick('project', 'Project', projects, 'No project'),
+    pick('label', 'Label', labels, 'No label'),
+    pick('initiative', 'Initiative', initiatives, 'Not from a pack'),
+    filtering()
+      ? h('button', { class: 'small', onclick: () => ((filters = { project: ALL, label: ALL, initiative: ALL }), saveFilters(), renderBoard()) }, 'Clear filters')
+      : null
+  )
+}
+
+/** The drop index among the shown cards → the index among all cards of the column. */
+function realIndex(stageId: string, shownIndex: number, dragged: string | null): number {
+  const all = byStage(stageId).filter((x) => x.id !== dragged)
+  const vis = all.filter(visible)
+  if (shownIndex < vis.length) return all.indexOf(vis[shownIndex])
+  return vis.length ? all.indexOf(vis[vis.length - 1]) + 1 : all.length
+}
+
 function renderColumn(stage: Stage, stageIndex: number) {
-  const tickets = byStage(stage.id)
+  const tickets = shown(stage.id)
   const list = h('div', { class: 'cards', 'data-stage': stage.id }, ...tickets.map((t) => renderCard(t, stageIndex)))
   const marker = h('div', { class: 'drop-marker' })
   const indexAt = (y: number) => {
@@ -252,7 +320,7 @@ function renderColumn(stage: Stage, stageIndex: number) {
     marker.remove()
     list.classList.remove('over')
     if (id?.startsWith('s:')) void adopt(id.slice(2), stage.id)
-    else if (id) void move(id, stage.id, i)
+    else if (id) void move(id, stage.id, realIndex(stage.id, i, id))
   })
   return h(
     'section',
@@ -377,7 +445,9 @@ function renderCard(t: Ticket, stageIndex: number) {
       t.pack ? h('span', { class: 'project-chip pack', title: `TechLead pack: projects/${t.pack.vaultProject}/initiatives/…${t.pack.initiative}` }, t.pack.initiative) : null,
       t.pack?.lane ? h('span', { class: 'project-chip', title: 'Lane' }, `[${t.pack.lane}]`) : null,
       t.pack?.jira ? h('span', { class: 'mono small muted' }, t.pack.jira) : null,
-      ...[...new Set([t.project, ...t.repos.map((r) => r.name)].filter((x): x is string => !!x))].map((name) => h('span', { class: 'project-chip', title: `Orca project ${name}` }, name)),
+      // Filtered to one project: its chip would be on every card, so it is hidden (D1).
+      ...projectsOf(t).filter((name) => name !== filters.project).map((name) => h('span', { class: 'project-chip', title: `Orca project ${name}` }, name)),
+      ...t.labels.map(labelChip),
       t.repos.some((r) => r.links.some((l) => l.kind === 'pr')) ? h('span', { class: 'muted', title: 'Has a pull request' }, '⇅') : null,
       t.run || t.agent ? h('span', { class: 'agent-badge' }, agentOf(t)) : null,
       t.tasks.length ? h('span', { class: `tasks${done === t.tasks.length ? ' all' : ''}`, title: 'Tasks done' }, `☑ ${done}/${t.tasks.length}`) : null,
@@ -699,6 +769,7 @@ function renderSide(t: Ticket): Child[] {
     select('Stage', t.stageId, s.board.stages.map((st) => [st.id, st.name]), (v) => void move(t.id, v, byStage(v).filter((x) => x.id !== t.id).length)),
     select('Priority', t.priority, PRIORITIES.map((p) => [p, PRIORITY_LABEL[p]]), (v) => update({ priority: v as Priority })),
     select('Agent', t.agent ?? '', [['', `Board default (${s.board.defaultAgent})`], ...s.agents.map((a): [string, string] => [a, a])], (v) => update({ agent: v || null })),
+    renderLabelPicker(t),
     h(
       'div',
       { class: `run-box${run ? ` s-${run.state}` : ''}` },
@@ -745,6 +816,32 @@ function renderSide(t: Ticket): Child[] {
       deleteArmed ? 'Click again to delete' : 'Delete ticket'
     )
   ]
+}
+
+function renderLabelPicker(t: Ticket) {
+  const set = (labels: string[]) => void req('ticket.update', { ticketId: t.id, patch: { labels } }).then(patchTicket)
+  const names = [...new Set([...snap!.board.labels.map((l) => l.name), ...t.labels])]
+  const add = h('input', { placeholder: 'new label, Enter', maxlength: 40, class: 'small-input', 'data-keep': `label-${t.id}` })
+  add.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && add.value.trim()) set([...t.labels, add.value.trim()])
+  })
+  return h(
+    'div',
+    { class: 'field' },
+    h('span', {}, 'Labels'),
+    h(
+      'div',
+      { class: 'links' },
+      ...names.map((n) =>
+        h(
+          'button',
+          { class: `label lbl-${labelColor(n)}${t.labels.includes(n) ? ' on' : ''}`, 'aria-pressed': String(t.labels.includes(n)), onclick: () => set(t.labels.includes(n) ? t.labels.filter((x) => x !== n) : [...t.labels, n]) },
+          n
+        )
+      )
+    ),
+    add
+  )
 }
 
 function renderQuestion(t: Ticket, q: Question) {
@@ -826,11 +923,13 @@ function openCreateDialog() {
   }, () => {})
   const title = h('input', { required: true, maxlength: 200, autocomplete: 'off' })
   const desc = h('textarea', { rows: 6, placeholder: 'Markdown. What should the agent do? How do we know it is done?' })
+  const labels = h('input', { placeholder: 'investigation, bug …', maxlength: 400, autocomplete: 'off' })
   const { submit } = dialog(
     'New ticket',
     [
       h('label', { class: 'field' }, h('span', {}, 'Title'), title),
       h('label', { class: 'field' }, h('span', {}, 'Description'), desc),
+      h('label', { class: 'field' }, h('span', {}, 'Labels (comma-separated)'), labels),
       h('label', { class: 'field' }, h('span', {}, 'Project'), project, h('small', { class: 'muted' }, 'The note goes to tickets/<project>/ in the vault. With a project the agent works in a new worktree of it.')),
       h(
         'div',
@@ -842,7 +941,9 @@ function openCreateDialog() {
     ],
     async () => {
       const repo = v.project === DEFAULT ? { repoMode: 'default' } : { project: v.project || null }
-      const t: Ticket = await req('ticket.create', { boardId: s.board.id, title: title.value.trim(), description: desc.value, stageId: v.stageId, priority: v.priority, agent: v.agent || null, ...repo })
+      const names = labels.value.split(',').map((x) => x.trim()).filter(Boolean)
+      const t: Ticket = await req('ticket.create', { boardId: s.board.id, title: title.value.trim(), description: desc.value, stageId: v.stageId, priority: v.priority, agent: v.agent || null, labels: names, ...repo })
+      refetchSoon() // new labels joined the board
       setSnap({ ...snap!, tickets: [...snap!.tickets.filter((x) => x.id !== t.id), t] })
     }
   )
@@ -856,6 +957,23 @@ function openSettings() {
   const name = h('input', { value: b.name, required: true, maxlength: 80 })
   const vault = h('input', { value: b.vaultPath, required: true, maxlength: 1000, class: 'mono' })
   const packs = h('input', { type: 'checkbox', checked: b.showPacks !== false })
+  let labels: BoardLabel[] = b.labels.map((l) => ({ ...l }))
+  const labelRows = h('div', { class: 'label-rows' })
+  const drawLabels = () =>
+    labelRows.replaceChildren(
+      ...labels.map((l, i) =>
+        h(
+          'div',
+          { class: 'row' },
+          h('input', { value: l.name, maxlength: 40, class: 'small-input', oninput: (e: Event) => (labels[i] = { ...l, name: (e.target as HTMLInputElement).value }) }),
+          h('select', { class: 'small-input', onchange: (e: Event) => (labels[i] = { ...labels[i], color: (e.target as HTMLSelectElement).value as LabelColor }) }, ...LABEL_COLORS.map((c) => h('option', { value: c, selected: c === l.color }, c))),
+          labelChip(l.name),
+          h('button', { type: 'button', class: 'small', title: 'Removes it from every ticket', onclick: () => ((labels = labels.filter((_, j) => j !== i)), drawLabels()) }, 'Remove')
+        )
+      ),
+      h('button', { type: 'button', class: 'small', onclick: () => ((labels = [...labels, { name: `label ${labels.length + 1}`, color: 'gray' }]), drawLabels()) }, '+ label')
+    )
+  drawLabels()
   const project = h('select', {}, h('option', { value: b.projectId ?? '', selected: true }, b.projectId ? 'Loading projects…' : 'Loading…'))
   const agent = h('select', {}, ...[...new Set([b.defaultAgent, ...snap.agents])].map((a) => h('option', { value: a, selected: a === b.defaultAgent }, a)))
   const stageInputs = b.stages.map((st) => h('input', { value: st.name, required: true, maxlength: 40, 'aria-label': `Stage name (${st.name})` }))
@@ -873,6 +991,7 @@ function openSettings() {
     [
       h('label', { class: 'field' }, h('span', {}, 'Name'), name),
       h('label', { class: 'field' }, h('span', {}, 'Vault'), vault, h('small', { class: 'muted' }, 'Tickets are notes in tickets/<project>/ of this folder. No-project tickets run here.')),
+      h('fieldset', { class: 'stages' }, h('legend', {}, 'Labels'), labelRows),
       h('label', { class: 'row' }, packs, h('span', {}, 'Show active TechLead task packs (projects/*/initiatives/*/3. tasks/)')),
       h('label', { class: 'field' }, h('span', {}, 'Default project'), project, h('small', { class: 'muted' }, 'Preselected for new tickets. Its worktrees without a ticket show as untracked sessions.')),
       h('label', { class: 'field' }, h('span', {}, 'Default agent'), agent),
@@ -886,7 +1005,7 @@ function openSettings() {
     async () => {
       const s: BoardSnapshot = await req('board.update', {
         boardId: b.id,
-        patch: { name: name.value.trim(), vaultPath: vault.value.trim(), showPacks: packs.checked, projectId: project.value || null, defaultAgent: agent.value, stages: b.stages.map((st, i) => ({ ...st, name: stageInputs[i].value.trim() || st.name })) }
+        patch: { name: name.value.trim(), vaultPath: vault.value.trim(), showPacks: packs.checked, labels: labels.map((l) => ({ ...l, name: l.name.trim() })).filter((l) => l.name), projectId: project.value || null, defaultAgent: agent.value, stages: b.stages.map((st, i) => ({ ...st, name: stageInputs[i].value.trim() || st.name })) }
       })
       setSnap(s, true)
     }

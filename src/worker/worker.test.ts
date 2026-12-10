@@ -448,3 +448,41 @@ test('TechLead packs show in place; the board changes only status, letter, alias
   assert.equal(tickets.filter((t) => t.pack).length, 0)
   await worker.deactivate()
 })
+
+test('labels: on the board with colors, in ticket notes, runtime-only on pack tasks', async () => {
+  const { host, worker, boardId, ticket, vault } = await setup()
+  // A color outside the palette (an old or hand-made client) is refused.
+  await assert.rejects(worker.request('board.update', { boardId, patch: { labels: [{ name: 'bug', color: 'pink' as 'red' }] } }), /color must be one of/)
+  await assert.rejects(worker.request('board.update', { boardId, patch: { labels: [{ name: 'Bug', color: 'red' }, { name: 'bug', color: 'blue' }] } }), /unique/)
+  await worker.request('board.update', { boardId, patch: { labels: [{ name: 'bug', color: 'red' }] } })
+
+  // Unknown names join the board (gray); known ones keep the board's spelling.
+  const t = await worker.request('ticket.create', { boardId, title: 'Labelled', labels: ['BUG', 'investigation'] })
+  assert.deepEqual(t.labels, ['bug', 'investigation'])
+  let snap = await worker.request('board.get', { boardId })
+  assert.deepEqual(snap.board.labels, [{ name: 'bug', color: 'red' }, { name: 'investigation', color: 'gray' }])
+  assert.match(note(vault, t.notePath!), /\npriority: none\nlabels: \[bug, investigation\]\n/)
+
+  // A hand edit reads back; removing a label from the board strips it from notes.
+  const path = join(vault, t.notePath!)
+  writeFileSync(path, note(vault, t.notePath!).replace('labels: [bug, investigation]', 'labels: [investigation, "needs data"]'))
+  snap = await worker.request('board.get', { boardId })
+  assert.deepEqual(snap.tickets.find((x) => x.id === t.id)!.labels, ['investigation', 'needs data'])
+  await worker.request('board.update', { boardId, patch: { labels: [{ name: 'bug', color: 'red' }] } })
+  assert.match(note(vault, t.notePath!), /\nlabels: \[\]\n/)
+
+  // The agent sees labels.
+  await worker.request('ticket.update', { ticketId: ticket.id, patch: { labels: ['bug'] } })
+  await worker.request('ticket.move', { ticketId: ticket.id, stageId: 'progress' })
+  const [{ prompt }] = host.callsOf('workspace.create') as { prompt: string }[]
+  assert.match(prompt, /\nLabels: bug\n/)
+
+  // Pack tasks: labels stay in the board, the TechLead note is untouched.
+  const dir = writePack(vault)
+  const before = note(vault, `${dir}/1. o - BLAI-1 - first-task.md`)
+  const demo = (await worker.request('board.get', { boardId })).tickets.find((x) => x.key === 'DEMO-1')!
+  await worker.request('ticket.update', { ticketId: demo.id, patch: { labels: ['bug'] } })
+  assert.equal(note(vault, `${dir}/1. o - BLAI-1 - first-task.md`), before)
+  assert.deepEqual((await worker.request('board.get', { boardId })).tickets.find((x) => x.key === 'DEMO-1')!.labels, ['bug'])
+  await worker.deactivate()
+})

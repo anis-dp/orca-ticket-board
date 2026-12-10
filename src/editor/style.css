@@ -216,3 +216,11 @@ time { font-size: 10px; color: var(--muted-fg); }
 .link-chip a { color: inherit; }
 .small-input { font-size: 12px; padding: 2px 6px; }
 .project-chip.pack { border-style: dashed; }
+.filters { padding: 4px 12px 8px; gap: 10px; }
+.filters .field { flex-direction: row; align-items: center; gap: 6px; }
+.label { --hue: #8a8f98; font: inherit; font-size: 11px; padding: 0 7px; border-radius: 999px; border: 1px solid transparent; background: color-mix(in srgb, var(--hue) 18%, var(--bg)); color: color-mix(in srgb, var(--hue) 70%, var(--fg)); cursor: default; }
+button.label { cursor: pointer; opacity: .55; }
+button.label.on { opacity: 1; border-color: color-mix(in srgb, var(--hue) 60%, var(--bg)); }
+.lbl-red { --hue: #e5484d; } .lbl-orange { --hue: #f76b15; } .lbl-yellow { --hue: #d6a400; } .lbl-green { --hue: #30a46c; }
+.lbl-teal { --hue: #12a594; } .lbl-blue { --hue: #3e63dd; } .lbl-purple { --hue: #8e4ec6; } .lbl-gray { --hue: #8a8f98; }
+.label-rows { display: flex; flex-direction: column; gap: 4px; }

@@ -75,7 +75,7 @@ export const TOOLS = [
 type Args = Record<string, unknown>
 
 function ticketMarkdown(t: Ticket): string {
-  const lines = [`# ${t.key}: ${t.title}`, '', `Project: ${t.project ?? 'none (the vault)'}`, '', t.description || '(no description)']
+  const lines = [`# ${t.key}: ${t.title}`, '', `Project: ${t.project ?? 'none (the vault)'}`, ...(t.labels.length ? [`Labels: ${t.labels.join(', ')}`] : []), '', t.description || '(no description)']
   if (t.repos.length) lines.push('', '## Repos', reposMarkdown(t))
   if (t.tasks.length) lines.push('', '## Tasks', ...t.tasks.map((x) => `- [${x.status}] (${x.id}) ${x.title}${x.note ? ` — ${x.note}` : ''}`))
   if (t.questions.length)

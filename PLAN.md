@@ -9,7 +9,7 @@ this fork; nothing goes upstream.
 | P1 | One global board, tickets stored as vault notes (`brain/tickets/`) | ✅ done 2026-12-10 |
 | P2 | Repo modes + runtime repos + project labels | ✅ done 2026-12-10 |
 | P3 | TechLead task packs on the board | ✅ done 2026-12-10 |
-| P4 | Labels UI + filters + project views | planned |
+| P4 | Labels UI + filters + project views | ✅ done 2026-12-10 |
 | P5 | Depends on | planned |
 | P6 | Approval: automated (Claude Opus 5.5, medium) or HITL | planned |
 | P7 | README, screenshots, 0.2.0 tag | planned |
@@ -310,7 +310,24 @@ Rules:
 
 ---
 
-## P4. Labels, filters, project views
+## P4. Labels, filters, project views ✅
+
+Built as below, with these specifics:
+
+- Board labels: name + one of 8 colors (gray, red, orange, yellow, green, teal, blue, purple),
+  unique names, ≤ 50. A name a ticket uses that the board doesn't have yet is added (gray)
+  instead of refused. Removing a label from the board strips it from every ticket note.
+- Ticket notes: `labels: [a, b]` (hand edits read back). Pack tasks: labels in runtime only, the
+  TechLead note is untouched. Labels go into the agent prompt and `get_ticket`.
+- UI: colored label chips on cards; label toggles + "new label" in the drawer; comma-separated
+  labels in the new-ticket dialog; label manager in settings.
+- Filter row: Project (All / No project / each), Label (All / No label / each), Initiative
+  (All / Not from a pack / each), per viewer per board in `localStorage`. Filtered to one project,
+  that project's chip is hidden on cards (D1). Drag-and-drop maps the drop slot among visible cards
+  to the real column position. Untracked sessions hide while a filter is on.
+- Removed the stale "Pick an Orca project" banner (a default project is optional since P1).
+- Approval-mode filter: added in P6 with the approval modes.
+- Tests 15/15; live check against the vault (label in the note, cleaned up).
 
 | Area | Change |
 | --- | --- |
