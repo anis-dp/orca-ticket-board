@@ -134,6 +134,15 @@ function visible(t: Ticket): boolean {
 const shown = (stageId: string) => byStage(stageId).filter(visible)
 const filtering = () => !!(filters.project || filters.label || filters.initiative)
 
+/** Dependencies not Done yet (same rule as the worker's deps.ts). */
+function waitingOn(t: Ticket): string[] {
+  const done = new Set(snap!.board.stages.filter((s) => s.isDone).map((s) => s.id))
+  return t.dependsOn.filter((k) => {
+    const d = snap!.tickets.find((x) => x.key === k)
+    return !!d && !done.has(d.stageId)
+  })
+}
+
 const labelColor = (name: string): LabelColor => snap?.board.labels.find((l) => l.name === name)?.color ?? 'gray'
 const labelChip = (name: string) => h('span', { class: `label lbl-${labelColor(name)}` }, name)
 const agentOf = (t: Ticket): AgentKind => t.agent ?? snap!.board.defaultAgent
@@ -436,6 +445,7 @@ function renderCard(t: Ticket, stageIndex: number) {
       h('span', { class: 'mono key' }, t.key),
       h('span', { class: 'grow' }),
       asked ? h('span', { title: 'Open question for you', 'aria-label': 'Open question' }, '❓') : null,
+      waitingOn(t).length ? h('span', { class: 'blocked', title: `Blocked by ${waitingOn(t).join(', ')}` }, `🔒 ${waitingOn(t).join(', ')}`) : null,
       runMark(t)
     ),
     h('span', { class: 'card-title' }, t.title),
@@ -573,6 +583,8 @@ function renderDrawer() {
     renderDescription(t),
     h('h2', {}, 'Repos'),
     renderRepos(t),
+    h('h2', {}, 'Dependencies'),
+    renderDeps(t),
     h('h2', {}, 'Thread'),
     renderThread(t),
     renderComposer(t)
@@ -673,6 +685,36 @@ function renderRepos(t: Ticket) {
     t.repos.length ? h('div', {}, ...rows) : h('p', { class: 'muted small' }, t.project ? `${t.project} — gets its worktree when the agent starts.` : t.repoMode === 'default' ? 'No repo (the board has no default project). The agent runs in the vault.' : 'No repo. The agent runs in the vault and adds repos if the work needs code.'),
     h('div', { class: 'row' }, repoName, h('button', { class: 'small', onclick: () => repoName.value.trim() && edit('ticket.repo.add', { repo: repoName.value.trim() }) }, '+ repo')),
     t.repos.length ? h('div', { class: 'row' }, target, kind, url, h('button', { class: 'small', onclick: () => url.value.trim() && edit('ticket.link.add', { repo: target.value, kind: kind.value, url: url.value.trim() }) }, '+ link')) : null
+  )
+}
+
+function renderDeps(t: Ticket) {
+  const s = snap!
+  const set = (dependsOn: string[]) => void req('ticket.update', { ticketId: t.id, patch: { dependsOn } }).then(patchTicket)
+  const waiting = new Set(waitingOn(t))
+  const line = (k: string, removable: boolean) => {
+    const d = s.tickets.find((x) => x.key === k)
+    return h(
+      'div',
+      { class: 'row dep' },
+      h('span', {}, waiting.has(k) ? '🔒' : d ? '✓' : '?'),
+      d ? h('button', { class: 'linkish mono', onclick: () => openDrawer(d.id) }, k) : h('span', { class: 'mono' }, k),
+      h('span', { class: 'grow' }, d ? d.title : 'not on the board'),
+      removable ? h('button', { class: 'icon', 'aria-label': `Remove ${k}`, onclick: () => set(t.dependsOn.filter((x) => x !== k)) }, '×') : null
+    )
+  }
+  const blocks = s.tickets.filter((x) => x.dependsOn.includes(t.key))
+  const others = s.tickets.filter((x) => x.id !== t.id && !t.dependsOn.includes(x.key)).sort((a, b) => a.key.localeCompare(b.key, undefined, { numeric: true }))
+  const pick = h('select', { class: 'small-input grow' }, h('option', { value: '' }, 'Add a dependency…'), ...others.map((x) => h('option', { value: x.key }, `${x.key} · ${x.title.slice(0, 60)}`)))
+  pick.onchange = () => pick.value && set([...t.dependsOn, pick.value])
+  return h(
+    'div',
+    { class: 'repos' },
+    h('strong', { class: 'small' }, 'Depends on'),
+    ...(t.dependsOn.length ? t.dependsOn.map((k) => line(k, !t.pack)) : [h('p', { class: 'muted small' }, 'Nothing.')]),
+    t.pack ? h('p', { class: 'muted small' }, 'From the TechLead note (depends_on); edit it there.') : h('div', { class: 'row' }, pick),
+    h('strong', { class: 'small' }, 'Blocks'),
+    ...(blocks.length ? blocks.map((x) => line(x.key, false)) : [h('p', { class: 'muted small' }, 'Nothing.')])
   )
 }
 
@@ -781,7 +823,9 @@ function renderSide(t: Ticket): Child[] {
         'div',
         { class: 'row' },
         run ? h('button', { class: 'small', onclick: () => void req('run.open', { ticketId: t.id }) }, 'Open terminal') : null,
-        h('button', { class: 'small', onclick: () => void req('run.start', { ticketId: t.id }).then(patchTicket) }, run ? 'Restart agent' : 'Start agent')
+        waitingOn(t).length && !(run && !run.endedAt && ['starting', 'working', 'blocked', 'waiting'].includes(run.state))
+          ? h('button', { class: 'small', title: `Blocked by ${waitingOn(t).join(', ')}`, onclick: () => void req('run.start', { ticketId: t.id, force: true }).then(patchTicket) }, 'Start anyway')
+          : h('button', { class: 'small', onclick: () => void req('run.start', { ticketId: t.id }).then(patchTicket) }, run ? 'Restart agent' : 'Start agent')
       )
     ),
     h(
@@ -957,6 +1001,7 @@ function openSettings() {
   const name = h('input', { value: b.name, required: true, maxlength: 80 })
   const vault = h('input', { value: b.vaultPath, required: true, maxlength: 1000, class: 'mono' })
   const packs = h('input', { type: 'checkbox', checked: b.showPacks !== false })
+  const autoStart = h('input', { type: 'checkbox', checked: b.autoStart === true })
   let labels: BoardLabel[] = b.labels.map((l) => ({ ...l }))
   const labelRows = h('div', { class: 'label-rows' })
   const drawLabels = () =>
@@ -992,6 +1037,7 @@ function openSettings() {
       h('label', { class: 'field' }, h('span', {}, 'Name'), name),
       h('label', { class: 'field' }, h('span', {}, 'Vault'), vault, h('small', { class: 'muted' }, 'Tickets are notes in tickets/<project>/ of this folder. No-project tickets run here.')),
       h('fieldset', { class: 'stages' }, h('legend', {}, 'Labels'), labelRows),
+      h('label', { class: 'row' }, autoStart, h('span', {}, 'When a ticket is Done, start the tickets waiting on it in Todo')),
       h('label', { class: 'row' }, packs, h('span', {}, 'Show active TechLead task packs (projects/*/initiatives/*/3. tasks/)')),
       h('label', { class: 'field' }, h('span', {}, 'Default project'), project, h('small', { class: 'muted' }, 'Preselected for new tickets. Its worktrees without a ticket show as untracked sessions.')),
       h('label', { class: 'field' }, h('span', {}, 'Default agent'), agent),
@@ -1005,7 +1051,7 @@ function openSettings() {
     async () => {
       const s: BoardSnapshot = await req('board.update', {
         boardId: b.id,
-        patch: { name: name.value.trim(), vaultPath: vault.value.trim(), showPacks: packs.checked, labels: labels.map((l) => ({ ...l, name: l.name.trim() })).filter((l) => l.name), projectId: project.value || null, defaultAgent: agent.value, stages: b.stages.map((st, i) => ({ ...st, name: stageInputs[i].value.trim() || st.name })) }
+        patch: { name: name.value.trim(), vaultPath: vault.value.trim(), showPacks: packs.checked, autoStart: autoStart.checked, labels: labels.map((l) => ({ ...l, name: l.name.trim() })).filter((l) => l.name), projectId: project.value || null, defaultAgent: agent.value, stages: b.stages.map((st, i) => ({ ...st, name: stageInputs[i].value.trim() || st.name })) }
       })
       setSnap(s, true)
     }

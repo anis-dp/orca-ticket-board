@@ -486,3 +486,70 @@ test('labels: on the board with colors, in ticket notes, runtime-only on pack ta
   assert.deepEqual((await worker.request('board.get', { boardId })).tickets.find((x) => x.key === 'DEMO-1')!.labels, ['bug'])
   await worker.deactivate()
 })
+
+test('depends on: validation, blocked letter, the gate and Start anyway, upstream outcome in the prompt', async () => {
+  const { host, worker, boardId, vault } = await setup()
+  const a = await worker.request('ticket.create', { boardId, title: 'Investigate', stageId: 'todo' })
+  const b = await worker.request('ticket.create', { boardId, title: 'Implement', project: 'app', stageId: 'todo' })
+  await assert.rejects(worker.request('ticket.update', { ticketId: b.id, patch: { dependsOn: [b.key] } }), /cannot depend on itself/)
+  await assert.rejects(worker.request('ticket.update', { ticketId: b.id, patch: { dependsOn: ['ZZ-9'] } }), /No ticket ZZ-9/)
+  let bb = await worker.request('ticket.update', { ticketId: b.id, patch: { dependsOn: [a.key.toLowerCase()] } })
+  assert.deepEqual(bb.dependsOn, ['TB-1'])
+  await assert.rejects(worker.request('ticket.update', { ticketId: a.id, patch: { dependsOn: [b.key] } }), /cycle: TB-1 → APP-2 → TB-1/)
+
+  // Waiting in Todo: the note is blocked (b) until TB-1 is done.
+  assert.deepEqual(notes(vault, 'app'), ['1. o - fix-the-login-bug.md', '2. b - implement.md'])
+  assert.match(note(vault, 'tickets/app/2. b - implement.md'), /\nstatus: blocked\nboard_stage: todo\n[\s\S]*\ndepends_on: \[TB-1\]\n/)
+
+  await assert.rejects(worker.request('ticket.move', { ticketId: b.id, stageId: 'progress' }), /blocked by TB-1\. Use Start anyway/)
+  assert.equal(host.callsOf('workspace.create').length, 0)
+
+  // A's outcome reaches B's agent.
+  const call = await mcpClient(worker)
+  await call('complete_ticket', { key: 'TB-1', summary: 'The 500 comes from the token refresh.' })
+  assert.match((await call('get_ticket', { key: b.key })).text, /## Depends on\n- TB-1 Investigate \(note tickets\/no-project\/1\. w - investigate\.md\)\n  Outcome: The 500 comes from the token refresh\./)
+  bb = await worker.request('ticket.move', { ticketId: b.id, stageId: 'progress', force: true })
+  assert.ok(bb.comments.some((c) => /Started anyway while blocked by TB-1/.test(c.markdown)))
+  const [{ prompt }] = host.callsOf('workspace.create') as { prompt: string }[]
+  assert.match(prompt, /Depends on \(use what they produced[^\n]*\n- TB-1 Investigate — The 500 comes from the token refresh\./)
+
+  // Done unblocks; deleting a dependency removes it from its dependents.
+  const c = await worker.request('ticket.create', { boardId, title: 'Docs', stageId: 'todo' })
+  await worker.request('ticket.update', { ticketId: c.id, patch: { dependsOn: ['TB-1'] } })
+  assert.deepEqual(notes(vault, 'no-project'), ['1. w - investigate.md', '2. b - docs.md'])
+  await worker.request('ticket.move', { ticketId: a.id, stageId: 'done' })
+  assert.deepEqual(notes(vault, 'no-project'), ['1. x - investigate.md', '2. o - docs.md'])
+  await worker.request('ticket.delete', { ticketId: a.id })
+  const snap = await worker.request('board.get', { boardId })
+  assert.deepEqual(snap.tickets.find((t) => t.id === c.id)!.dependsOn, [])
+  assert.match(note(vault, 'tickets/no-project/2. o - docs.md'), /\ndepends_on: \[\]\n/)
+  await worker.deactivate()
+})
+
+test('auto-start: when a ticket is done, its unblocked dependents in Todo start', async () => {
+  const { host, worker, boardId } = await setup()
+  await worker.request('board.update', { boardId, patch: { autoStart: true } })
+  const a = await worker.request('ticket.create', { boardId, title: 'First', stageId: 'review' })
+  const b = await worker.request('ticket.create', { boardId, title: 'Second', project: 'app', stageId: 'todo' })
+  const later = await worker.request('ticket.create', { boardId, title: 'Not yet', project: 'app', stageId: 'backlog' })
+  await worker.request('ticket.update', { ticketId: b.id, patch: { dependsOn: [a.key] } })
+  await worker.request('ticket.update', { ticketId: later.id, patch: { dependsOn: [a.key] } })
+  await worker.request('ticket.move', { ticketId: a.id, stageId: 'done' })
+  const snap = await worker.request('board.get', { boardId })
+  const sb = snap.tickets.find((t) => t.id === b.id)!
+  assert.deepEqual([sb.stageId, sb.run?.state], ['progress', 'starting'])
+  assert.ok(sb.comments.some((c) => /Started automatically: TB-1 is done/.test(c.markdown)))
+  assert.equal(snap.tickets.find((t) => t.id === later.id)!.stageId, 'backlog') // only Todo waits to start
+  assert.equal(host.callsOf('workspace.create').length, 1)
+  await worker.deactivate()
+})
+
+test('pack tasks are gated by their depends_on, which stays read-only', async () => {
+  const { worker, boardId, vault } = await setup()
+  writePack(vault)
+  const tickets = (await worker.request('board.get', { boardId })).tickets
+  const second = tickets.find((t) => t.key === 'DEMO-2')!
+  await assert.rejects(worker.request('ticket.move', { ticketId: second.id, stageId: 'progress' }), /DEMO-2 is blocked by DEMO-1/)
+  await assert.rejects(worker.request('ticket.update', { ticketId: second.id, patch: { dependsOn: [] } }), /its depends_on is in its note/)
+  await worker.deactivate()
+})

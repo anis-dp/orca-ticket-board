@@ -10,7 +10,7 @@ this fork; nothing goes upstream.
 | P2 | Repo modes + runtime repos + project labels | ✅ done 2026-12-10 |
 | P3 | TechLead task packs on the board | ✅ done 2026-12-10 |
 | P4 | Labels UI + filters + project views | ✅ done 2026-12-10 |
-| P5 | Depends on | planned |
+| P5 | Depends on | ✅ done 2026-12-10 |
 | P6 | Approval: automated (Claude Opus 5.5, medium) or HITL | planned |
 | P7 | README, screenshots, 0.2.0 tag | planned |
 
@@ -338,7 +338,27 @@ Built as below, with these specifics:
 
 ---
 
-## P5. Depends on
+## P5. Depends on ✅
+
+Built as below, with these specifics:
+
+- `src/worker/deps.ts`: `blockedBy` (deps not in a Done stage; a key not on the board doesn't
+  block), `checkDeps` (known keys, not itself, no cycle; the error names the cycle path),
+  `dependents`.
+- Ticket notes: `depends_on: [KEYS]` written; while waiting in Backlog/Todo the note is
+  `status: blocked`, letter `b`, flipping to `o` when the last dependency is Done (index too).
+- Pack tasks are gated by their own `depends_on` (mapped to same-pack keys); editing it on the
+  board is refused. The board does not flip a pack task's `b`/`o` on its own: TechLead owns it.
+- Gate in `ticket.move` and `startRun`; `force: true` ("Start anyway") starts it and leaves a
+  system comment. Auto-start (board setting, off by default) starts dependents waiting in the
+  stage before the agent stage (Todo) when their last dependency reaches Done.
+- Upstream outcome: the prompt lists each dependency with its outcome (cut to 300 chars) and note
+  path; `get_ticket` gives the full outcome and repo links.
+- Deleting a ticket removes its key from other tickets' `depends_on`.
+- UI: lock + "blocked by …" on cards; drawer Dependencies section (Depends on with picker and
+  remove, Blocks list, click a key to open it); "Start anyway" in the run box; auto-start checkbox.
+- Tests 18/18. Live read: 186 pack tasks, 97 waiting on dependencies, no dangling keys; vault
+  unchanged.
 
 | Area | Change |
 | --- | --- |

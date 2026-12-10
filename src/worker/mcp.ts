@@ -74,9 +74,20 @@ export const TOOLS = [
 
 type Args = Record<string, unknown>
 
-function ticketMarkdown(t: Ticket): string {
+function ticketMarkdown(t: Ticket, all?: Ticket[]): string {
   const lines = [`# ${t.key}: ${t.title}`, '', `Project: ${t.project ?? 'none (the vault)'}`, ...(t.labels.length ? [`Labels: ${t.labels.join(', ')}`] : []), '', t.description || '(no description)']
   if (t.repos.length) lines.push('', '## Repos', reposMarkdown(t))
+  if (t.dependsOn.length && all)
+    lines.push(
+      '',
+      '## Depends on',
+      ...t.dependsOn.map((k) => {
+        const d = all.find((x) => x.key === k)
+        if (!d) return `- ${k} (not on the board)`
+        const links = d.repos.flatMap((r) => r.links.map((l) => `${l.kind} ${l.url}`)).join('; ')
+        return `- ${d.key} ${d.title}${d.notePath ? ` (note ${d.notePath})` : ''}${links ? ` [${links}]` : ''}${d.summary ? `\n  Outcome: ${d.summary}` : ''}`
+      })
+    )
   if (t.tasks.length) lines.push('', '## Tasks', ...t.tasks.map((x) => `- [${x.status}] (${x.id}) ${x.title}${x.note ? ` — ${x.note}` : ''}`))
   if (t.questions.length)
     lines.push('', '## Questions', ...t.questions.map((q) => `- (${q.status}) ${q.title}${q.answer ? ` → ${q.answer.choice ?? ''} ${q.answer.text ?? ''}`.trimEnd() : ''}`))
@@ -102,7 +113,7 @@ async function callTool(ctx: Ctx, name: string, args: Args): Promise<string> {
     case 'get_ticket': {
       for (const { tickets } of await ctx.store.all()) {
         const t = tickets.find((x) => x.key === k)
-        if (t) return ticketMarkdown(t)
+        if (t) return ticketMarkdown(t, tickets)
       }
       fail(`No ticket ${k}`)
     }

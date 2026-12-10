@@ -5,6 +5,7 @@
 import type { JsonValue } from 'orca/worker'
 import type { Board, Stage, Ticket } from '../protocol'
 import { defaultVaultPath, deleteNote, readNotes, readPacks, statusOf, writeIndex, writeNote, type NoteDef } from './vault'
+import { blockedBy } from './deps'
 
 type Storage = {
   get(key: string): Promise<JsonValue | null>
@@ -69,6 +70,7 @@ export function createStore(storage: Storage, onChange: (boardId: string, ticket
       b.prefixes ??= {}
       b.showPacks ??= true
       b.labels ??= []
+      b.autoStart ??= false
     }
     return b
   }
@@ -99,9 +101,10 @@ export function createStore(storage: Storage, onChange: (boardId: string, ticket
 
   /** Writes changed notes (create/update/rename), removes notes of deleted tickets, then the index and storage. */
   async function persist(b: Board, ts: Ticket[], before: Ticket[]) {
-    for (const t of ts) await writeNote(b, t)
+    const blocked = (t: Ticket) => blockedBy(b, ts, t).length > 0
+    for (const t of ts) await writeNote(b, t, blocked(t))
     for (const t of before) if (!ts.some((x) => x.id === t.id)) await deleteNote(b, t)
-    await writeIndex(b, ts)
+    await writeIndex(b, ts, blocked)
     await save(`board:${b.id}`, b)
     await save(`tickets:${b.id}`, ts)
   }
@@ -168,6 +171,7 @@ export function createStore(storage: Storage, onChange: (boardId: string, ticket
         prefixes: {},
         showPacks: true,
         labels: [],
+        autoStart: false,
         defaultAgent,
         stages: defaultStages(),
         createdAt: Date.now()

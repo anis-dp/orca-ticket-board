@@ -7,11 +7,12 @@ import { isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { LABEL_COLORS, MCP_PORT, type Board, type BoardLabel, type BoardSnapshot, type LabelColor, type Overview, type Priority, type RepoMode, type Stage, type Ticket } from '../protocol'
 import { createStore, fail, newId, placeInColumn, text } from './store'
-import { AGENTS, isActive, listProjects, onAgentStatus, onWorkspaceRemoved, openRun, resolveTarget, startRun, typeToAgent, vaultWorkspace, type Ctx } from './runs'
+import { AGENTS, isActive, listProjects, onAgentStatus, onWorkspaceRemoved, openRun, resolveTarget, startRun, systemComment, typeToAgent, vaultWorkspace, type Ctx } from './runs'
 import { startMcpServer } from './mcp'
 import { adoptSession, openBoard, sessionsFor } from './sessions'
 import { nextKey, TICKETS_DIR } from './vault'
 import { addLink, findProject, linkFrom, repoOf, upsertRepo } from './repos'
+import { blockedBy, checkDeps, dependents } from './deps'
 
 const PRIORITIES: Priority[] = ['none', 'low', 'medium', 'high', 'urgent']
 const STATUS_ITEM = 'agents'
@@ -161,6 +162,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (patch.name !== undefined) board.name = text(patch.name, 'name', 80)
       if (patch.projectId !== undefined) board.projectId = patch.projectId === null ? null : text(patch.projectId, 'projectId', 200)
       if (patch.showPacks !== undefined) board.showPacks = patch.showPacks === true
+      if (patch.autoStart !== undefined) board.autoStart = patch.autoStart === true
       if (patch.labels !== undefined) {
         board.labels = labelsFrom(patch.labels)
         // A removed label leaves every ticket that had it.
@@ -236,7 +238,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('ticket.update', ({ ticketId, patch }) =>
-    store.editTicket(byId(ticketId), (t, board) => {
+    store.editTicket(byId(ticketId), (t, board, tickets) => {
+      if (t.pack && patch.dependsOn !== undefined) fail(`${t.key} is a TechLead task: its depends_on is in its note`, 'conflict')
+      if (patch.dependsOn !== undefined) t.dependsOn = checkDeps(tickets, t, patch.dependsOn)
       if (t.pack && (patch.title !== undefined || patch.description !== undefined)) fail(`${t.key} is a TechLead task: edit its note in the vault`, 'conflict')
       if (patch.title !== undefined) t.title = text(patch.title, 'title', 300)
       if (patch.description !== undefined) t.description = text(patch.description, 'description', 50000, true)
@@ -247,21 +251,57 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   )
 
-  orca.panels.handle('ticket.move', async ({ ticketId, stageId, position }) => {
+  orca.panels.handle('ticket.move', async ({ ticketId, stageId, position, force }) => {
     const start = await store.editTicket(byId(ticketId), async (t, board, tickets) => {
       const stage = board.stages.find((s) => s.id === stageId) ?? fail(`No stage ${stageId}`)
       const entering = !!stage.triggersAgent && t.stageId !== stage.id && !isActive(t.run)
-      if (entering) await resolveTarget(ctx, board, t) // refuses the move when the agent has nowhere to run
+      if (entering) {
+        const waiting = blockedBy(board, tickets, t)
+        if (waiting.length && !force) fail(`${t.key} is blocked by ${waiting.join(', ')}. Use Start anyway to start it now.`, 'conflict')
+        await resolveTarget(ctx, board, t) // refuses the move when the agent has nowhere to run
+      }
+      const finishing = !!stage.isDone && t.stageId !== stage.id
       t.stageId = stage.id
       placeInColumn(tickets, t, typeof position === 'number' ? position : undefined)
-      return { ticket: t, entering }
+      return { ticket: t, entering, finishing }
     })
-    return start.entering ? startRun(ctx, start.ticket.id) : start.ticket
+    const moved = start.entering ? await startRun(ctx, start.ticket.id, { force: force === true }) : start.ticket
+    if (start.finishing) await autoStartDependents(start.ticket.key)
+    return moved
   })
+
+  /** Board option: a ticket reached Done → start each dependent waiting in the stage before the agent stage, now unblocked. */
+  async function autoStartDependents(key: string) {
+    const ready = await store.editTicket(
+      (t) => t.key === key,
+      (_t, board, tickets) => {
+        if (!board.autoStart) return []
+        const trigger = board.stages.findIndex((s) => s.triggersAgent)
+        const waitingStage = board.stages[trigger - 1]
+        if (trigger < 1 || !waitingStage) return []
+        return dependents(tickets, key)
+          .filter((d) => d.stageId === waitingStage.id && !isActive(d.run) && blockedBy(board, tickets, d).length === 0)
+          .map((d) => ({ id: d.id, stageId: board.stages[trigger].id }))
+      }
+    )
+    for (const r of ready) {
+      try {
+        await store.editTicket(byId(r.id), (t, _board, tickets) => {
+          t.stageId = r.stageId
+          placeInColumn(tickets, t)
+          t.comments.push(systemComment(`Started automatically: ${key} is done.`))
+        })
+        await startRun(ctx, r.id)
+      } catch (e) {
+        orca.log(`auto-start ${r.id} failed: ${e}`)
+      }
+    }
+  }
 
   orca.panels.handle('ticket.delete', async ({ ticketId }) => {
     await store.editTicket(byId(ticketId), (t, _board, tickets) => {
       if (t.pack) fail(`${t.key} is a TechLead task: cancel it in its pack, not here`, 'conflict')
+      for (const d of dependents(tickets, t.key)) if (!d.pack) d.dependsOn = d.dependsOn.filter((k) => k !== t.key)
       tickets.splice(tickets.indexOf(t), 1)
       tickets.filter((x) => x.stageId === t.stageId).sort((a, b) => a.position - b.position).forEach((x, i) => (x.position = i))
     })
@@ -296,7 +336,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return t
   })
 
-  orca.panels.handle('run.start', ({ ticketId }) => startRun(ctx, text(ticketId, 'ticketId', 40)))
+  orca.panels.handle('run.start', ({ ticketId, force }) => startRun(ctx, text(ticketId, 'ticketId', 40), { force: force === true }))
 
   orca.panels.handle('ticket.repo.add', async ({ ticketId, repo }) => {
     const project = await findProject(ctx, text(repo, 'repo', 1000))

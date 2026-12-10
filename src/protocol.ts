@@ -29,6 +29,8 @@ export interface Board {
   prefixes: Record<string, string>
   /** Free labels and their colors. Project, initiative and lane chips are derived, not labels. */
   labels: BoardLabel[]
+  /** When a ticket reaches Done, start dependents waiting in the stage before the agent stage. */
+  autoStart: boolean
   /** Show active TechLead packs (projects/<p>/initiatives/<i>/3. tasks/) on the board. */
   showPacks: boolean
   defaultAgent: AgentKind
@@ -139,7 +141,7 @@ export interface Ticket {
   pack: PackInfo | null
   /** Label names (note frontmatter `labels:`; runtime only for pack tasks). */
   labels: string[]
-  /** Keys of tickets this one depends on (gating comes in P5). */
+  /** Keys of tickets this one depends on; met when they are Done (note `depends_on:`; read-only on pack tasks). */
   dependsOn: string[]
   /** Primary + linked repos with their worktrees and links (note frontmatter `repos:`). */
   repos: TicketRepo[]
@@ -205,7 +207,7 @@ declare module 'orca' {
     'board.create': { input: { name: string; keyPrefix: string }; output: BoardSnapshot }
     'board.get': { input: { boardId: string }; output: BoardSnapshot }
     'board.update': {
-      input: { boardId: string; patch: Partial<Pick<Board, 'name' | 'projectId' | 'vaultPath' | 'showPacks' | 'labels' | 'defaultAgent' | 'stages'>> }
+      input: { boardId: string; patch: Partial<Pick<Board, 'name' | 'projectId' | 'vaultPath' | 'showPacks' | 'labels' | 'autoStart' | 'defaultAgent' | 'stages'>> }
       output: BoardSnapshot
     }
     /** Orca projects (git repos) to pick from for board.projectId. */
@@ -217,17 +219,18 @@ declare module 'orca' {
       output: Ticket
     }
     'ticket.update': {
-      input: { ticketId: string; patch: Partial<Pick<Ticket, 'title' | 'description' | 'priority' | 'agent' | 'labels'>> }
+      input: { ticketId: string; patch: Partial<Pick<Ticket, 'title' | 'description' | 'priority' | 'agent' | 'labels' | 'dependsOn'>> }
       output: Ticket
     }
     /** Move (and reorder). Entering a triggersAgent stage starts the agent. */
-    'ticket.move': { input: { ticketId: string; stageId: string; position?: number }; output: Ticket }
+    /** force: start the agent even though dependencies are not Done ("Start anyway"). */
+    'ticket.move': { input: { ticketId: string; stageId: string; position?: number; force?: boolean }; output: Ticket }
     'ticket.delete': { input: { ticketId: string }; output: { ok: true } }
     /** A person's comment. If the ticket's agent is running, it is also typed into its terminal. */
     'ticket.comment': { input: { ticketId: string; markdown: string }; output: Ticket }
     'question.answer': { input: { ticketId: string; questionId: string; choice?: string; text?: string }; output: Ticket }
     /** Start / restart the agent by hand (same as moving into the trigger stage). */
-    'run.start': { input: { ticketId: string }; output: Ticket }
+    'run.start': { input: { ticketId: string; force?: boolean }; output: Ticket }
     /** A person adds a repo to the ticket (no worktree yet; the agent's add_repo creates one). */
     'ticket.repo.add': { input: { ticketId: string; repo: string }; output: Ticket }
     /** Remove a linked repo from the ticket (its worktree stays). The primary cannot be removed. */

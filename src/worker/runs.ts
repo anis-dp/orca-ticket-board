@@ -5,6 +5,7 @@ import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import type { AgentRun, Board, Comment, RunState, Ticket } from '../protocol'
 import { fail, newId, placeInColumn, type Store } from './store'
 import { findProject, reposMarkdown, sameWorkspace, upsertRepo, worktreeOf } from './repos'
+import { blockedBy } from './deps'
 
 export type Ctx = { orca: OrcaWorkerApi; store: Store }
 
@@ -43,7 +44,7 @@ function fit(text: string, max: number, key: string): string {
   return text.slice(0, max - note.length) + note
 }
 
-export function buildPrompt(ticket: Ticket, vaultPath?: string): string {
+export function buildPrompt(ticket: Ticket, vaultPath?: string, tickets: Ticket[] = []): string {
   const k = ticket.key
   const comments = ticket.comments
     .map((c) => `- ${c.author.kind === 'agent' ? `agent (${c.author.agent})` : c.author.kind}: ${c.markdown}`)
@@ -70,7 +71,13 @@ export function buildPrompt(ticket: Ticket, vaultPath?: string): string {
   const repos = reposMarkdown(ticket)
   const spec = pack ? 'The task note above is the spec; read it first.' : ticket.description || '(no description)'
   const labels = ticket.labels.length ? [`Labels: ${ticket.labels.join(', ')}`, ''] : []
-  const body = [...labels, spec, ...(repos ? ['', 'Repos:', repos] : []), ...(comments ? ['', 'Comments so far:', comments] : [])].join('\n')
+  // What upstream tickets produced: their outcome (cut) and note, so this agent builds on it.
+  const deps = ticket.dependsOn
+    .map((k) => tickets.find((x) => x.key === k))
+    .filter((d): d is Ticket => !!d)
+    .map((d) => `- ${d.key} ${d.title}${d.summary ? ` — ${d.summary.replace(/\s+/g, ' ').slice(0, 300)}` : ''}${vaultPath && d.notePath ? ` (${join(vaultPath, d.notePath)})` : ''}`)
+  const depLines = deps.length ? ['Depends on (use what they produced; get_ticket has their full outcome):', ...deps, ''] : []
+  const body = [...labels, ...depLines, spec, ...(repos ? ['', 'Repos:', repos] : []), ...(comments ? ['', 'Comments so far:', comments] : [])].join('\n')
   // Instructions always survive; a long description/comment list is cut and get_ticket has the rest.
   return [fit(head, 600, k), '', fit(body, TEXT_MAX - Math.min(head.length, 600) - tail.length - 3, k), tail].join('\n')
 }
@@ -102,20 +109,23 @@ export async function vaultWorkspace(ctx: Ctx, board: Board): Promise<string> {
 }
 
 /** Start the ticket's agent unless one is running. Throws when it has nowhere to run (resolveTarget). */
-export async function startRun(ctx: Ctx, ticketId: string): Promise<Ticket> {
+export async function startRun(ctx: Ctx, ticketId: string, opts: { force?: boolean } = {}): Promise<Ticket> {
   // Claim the run under the lock (state starting, no workspace yet) so a second start is a no-op,
   // then create the workspace outside it: worktree setup can take a while.
   const claim = await ctx.store.editTicket(
     (t) => t.id === ticketId,
-    async (t, board) => {
+    async (t, board, tickets) => {
       if (isActive(t.run)) return null
+      const waiting = blockedBy(board, tickets, t)
+      if (waiting.length && !opts.force) fail(`${t.key} is blocked by ${waiting.join(', ')}. Use Start anyway to start it now.`, 'conflict')
+      if (waiting.length) t.comments.push(systemComment(`Started anyway while blocked by ${waiting.join(', ')}.`))
       const target = await resolveTarget(ctx, board, t)
       const agent = t.agent ?? board.defaultAgent
       const now = Date.now()
       // A finished run whose worktree still exists: rerun there instead of making a new worktree.
       const reuse = t.run && !t.run.endedAt && t.run.workspaceId ? t.run.workspaceId : null
       t.run = { agent, workspaceId: reuse ?? '', terminalId: null, state: 'starting', startedAt: now, stateAt: now, endedAt: null }
-      return { target, agent, reuse, name: `${t.key.toLowerCase()}-${slug(t.title)}`.replace(/-$/, ''), prompt: buildPrompt(t, board.vaultPath) }
+      return { target, agent, reuse, name: `${t.key.toLowerCase()}-${slug(t.title)}`.replace(/-$/, ''), prompt: buildPrompt(t, board.vaultPath, tickets) }
     }
   )
   if (!claim) return ticketById(ctx, ticketId)

@@ -224,3 +224,6 @@ button.label.on { opacity: 1; border-color: color-mix(in srgb, var(--hue) 60%, v
 .lbl-red { --hue: #e5484d; } .lbl-orange { --hue: #f76b15; } .lbl-yellow { --hue: #d6a400; } .lbl-green { --hue: #30a46c; }
 .lbl-teal { --hue: #12a594; } .lbl-blue { --hue: #3e63dd; } .lbl-purple { --hue: #8e4ec6; } .lbl-gray { --hue: #8a8f98; }
 .label-rows { display: flex; flex-direction: column; gap: 4px; }
+.blocked { font-size: 11px; color: var(--muted-fg); }
+.dep { gap: 6px; font-size: 12px; }
+.linkish { background: none; border: none; padding: 0; color: var(--primary); cursor: pointer; }
