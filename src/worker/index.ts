@@ -5,12 +5,13 @@ import { mkdir } from 'node:fs/promises'
 import type { Server } from 'node:http'
 import { isAbsolute, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { MCP_PORT, type Board, type BoardSnapshot, type Overview, type Priority, type Stage, type Ticket } from '../protocol'
+import { MCP_PORT, type Board, type BoardSnapshot, type Overview, type Priority, type RepoMode, type Stage, type Ticket } from '../protocol'
 import { createStore, fail, newId, placeInColumn, text } from './store'
 import { AGENTS, isActive, listProjects, onAgentStatus, onWorkspaceRemoved, openRun, resolveTarget, startRun, typeToAgent, vaultWorkspace, type Ctx } from './runs'
 import { startMcpServer } from './mcp'
 import { adoptSession, openBoard, sessionsFor } from './sessions'
 import { nextKey, TICKETS_DIR } from './vault'
+import { addLink, findProject, linkFrom, repoOf, upsertRepo } from './repos'
 
 const PRIORITIES: Priority[] = ['none', 'low', 'medium', 'high', 'urgent']
 const STATUS_ITEM = 'agents'
@@ -147,7 +148,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('ticket.create', async (input) => {
     const title = text(input.title, 'title', 300)
     const description = text(input.description, 'description', 50000, true)
-    const project = input.project ? text(input.project, 'project', 200) : null
+    // Repo mode: 'default' takes the board's default project (none when it has no default);
+    // a named project is 'manual'; otherwise 'none' (the agent runs in the vault).
+    const named = input.project ? text(input.project, 'project', 200) : null
+    const repoMode: RepoMode = input.repoMode === 'default' ? 'default' : named ? 'manual' : 'none'
+    let project = named
+    if (repoMode === 'default') {
+      const { board } = await store.load(text(input.boardId, 'boardId', 40))
+      const { projects } = board.projectId ? await orca.host.call('project.list', {}) : { projects: [] }
+      project = projects.find((p) => p.id === board.projectId)?.name ?? null
+    }
     return store.editBoard(text(input.boardId, 'boardId', 40), (board, tickets) => {
       const stageId = input.stageId ?? board.stages[0].id
       if (!board.stages.some((s) => s.id === stageId)) fail(`No stage ${stageId}`)
@@ -157,6 +167,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         boardId: board.id,
         key: nextKey(board, tickets, project),
         project,
+        repoMode,
+        repos: [],
         notePath: null,
         title,
         description,
@@ -237,6 +249,39 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('run.start', ({ ticketId }) => startRun(ctx, text(ticketId, 'ticketId', 40)))
+
+  orca.panels.handle('ticket.repo.add', async ({ ticketId, repo }) => {
+    const project = await findProject(ctx, text(repo, 'repo', 1000))
+    return store.editTicket(byId(ticketId), (t) => {
+      upsertRepo(t, { name: project.name, projectId: project.id, role: 'linked', workspaceId: null, path: null, branch: null, addedBy: { kind: 'person' } })
+      return t
+    })
+  })
+
+  orca.panels.handle('ticket.repo.remove', ({ ticketId, repo }) =>
+    store.editTicket(byId(ticketId), (t) => {
+      const r = repoOf(t, text(repo, 'repo', 200)) ?? fail(`${repo} is not on ${t.key}`, 'not_found')
+      if (r.role === 'primary') fail('The primary repo cannot be removed', 'conflict')
+      t.repos.splice(t.repos.indexOf(r), 1)
+      return t
+    })
+  )
+
+  orca.panels.handle('ticket.link.add', (input) =>
+    store.editTicket(byId(input.ticketId), (t) => {
+      const r = repoOf(t, text(input.repo, 'repo', 200)) ?? fail(`${input.repo} is not on ${t.key}`, 'not_found')
+      addLink(r, linkFrom(input, { kind: 'person' }))
+      return t
+    })
+  )
+
+  orca.panels.handle('ticket.link.remove', ({ ticketId, repo, url }) =>
+    store.editTicket(byId(ticketId), (t) => {
+      const r = repoOf(t, text(repo, 'repo', 200)) ?? fail(`${repo} is not on ${t.key}`, 'not_found')
+      r.links = r.links.filter((l) => l.url !== url)
+      return t
+    })
+  )
 
   orca.panels.handle('note.open', async ({ ticketId }) => {
     const match = byId(ticketId)

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import type { AgentRun, Board, Comment, RunState, Ticket } from '../protocol'
 import { fail, newId, placeInColumn, type Store } from './store'
+import { reposMarkdown, sameWorkspace, upsertRepo, worktreeOf } from './repos'
 
 export type Ctx = { orca: OrcaWorkerApi; store: Store }
 
@@ -30,7 +31,7 @@ export function moveToReview(board: Board, tickets: Ticket[], ticket: Ticket): v
   placeInColumn(tickets, ticket)
 }
 
-const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 32).replace(/-$/, '')
+export const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 32).replace(/-$/, '')
 
 /** Orca refuses prompts and terminal text longer than this (PLUGIN_HOST_TEXT_MAX_LENGTH). */
 export const TEXT_MAX = 4096
@@ -56,12 +57,14 @@ export function buildPrompt(ticket: Ticket, vaultPath?: string): string {
     '3. When you need a decision from a person, call ask_question, then STOP and wait: the answer will be typed here as a new message.',
     '4. When the work is finished, call complete_ticket with a short summary of what you changed.',
     'Use get_ticket to re-read the ticket at any time.',
+    'If the work needs code in a repo this ticket does not have yet, call add_repo with the repo name (list_repos lists them) and a reason, then work in the path it returns. Call link_repo for every branch or PR you push.',
     ...(vaultPath && ticket.notePath ? [`The ticket is the vault note ${join(vaultPath, ticket.notePath)}; the board writes it, do not edit it.`] : []),
     ...(vaultPath && !ticket.project
       ? ['You are in the vault. Write findings as new notes following its AGENTS.md. Do not edit index notes (0. … - index); other agents write here too.']
       : [])
   ].join('\n')
-  const body = [ticket.description || '(no description)', ...(comments ? ['', 'Comments so far:', comments] : [])].join('\n')
+  const repos = reposMarkdown(ticket)
+  const body = [ticket.description || '(no description)', ...(repos ? ['', 'Repos:', repos] : []), ...(comments ? ['', 'Comments so far:', comments] : [])].join('\n')
   // Instructions always survive; a long description/comment list is cut and get_ticket has the rest.
   return [fit(head, 300, k), '', fit(body, TEXT_MAX - Math.min(head.length, 300) - tail.length - 3, k), tail].join('\n')
 }
@@ -115,9 +118,13 @@ export async function startRun(ctx: Ctx, ticketId: string): Promise<Ticket> {
   } catch (e) {
     error = e instanceof Error ? e.message : String(e)
   }
+  // The new worktree's path and branch, for the ticket's primary repo.
+  const fresh = created && claim.target.kind === 'worktree' && !claim.reuse ? await worktreeOf(ctx, created.workspaceId) : null
   return ctx.store.editTicket(
     (t) => t.id === ticketId,
     (t) => {
+      if (fresh && created && claim.target.kind === 'worktree' && t.project)
+        upsertRepo(t, { name: t.project, projectId: claim.target.projectId, role: 'primary', workspaceId: created.workspaceId, ...fresh, addedBy: { kind: 'system' } })
       if (!t.run) return t // deleted run meanwhile; nothing to fill
       t.run.stateAt = Date.now()
       if (created) {
@@ -174,7 +181,19 @@ export async function onAgentStatus(ctx: Ctx, e: StatusEvent): Promise<void> {
 }
 
 export async function onWorkspaceRemoved(ctx: Ctx, e: PluginEvents['workspace.removed']): Promise<void> {
-  const ids = [e.workspaceId, e.workspaceListId].filter(Boolean)
+  const ids = [e.workspaceId, e.workspaceListId].filter(Boolean) as string[]
+  // A linked repo's worktree went away: forget it; the run (in the primary) goes on.
+  const linked = (t: Ticket) => t.repos.some((r) => r.role === 'linked' && r.workspaceId && ids.some((id) => sameWorkspace(id, r.workspaceId!)))
+  for (const { tickets } of await ctx.store.all()) {
+    if (!tickets.some(linked)) continue
+    await ctx.store.editTicket(linked, (t) => {
+      for (const r of t.repos)
+        if (r.role === 'linked' && r.workspaceId && ids.some((id) => sameWorkspace(id, r.workspaceId!))) {
+          t.comments.push(systemComment(`Worktree of ${r.name} removed.`))
+          Object.assign(r, { workspaceId: null, path: null })
+        }
+    })
+  }
   const owns = (t: Ticket) => !!t.run && !t.run.endedAt && ids.includes(t.run.workspaceId)
   for (const { tickets } of await ctx.store.all()) {
     if (!tickets.some(owns)) continue

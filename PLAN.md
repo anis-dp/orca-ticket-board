@@ -7,7 +7,7 @@ this fork; nothing goes upstream.
 | --- | --- | --- |
 | P0 | Fork setup, replace the installed plugin | ✅ done 2026-12-10 |
 | P1 | One global board, tickets stored as vault notes (`brain/tickets/`) | ✅ done 2026-12-10 |
-| P2 | Repo modes + runtime repos + project labels | planned |
+| P2 | Repo modes + runtime repos + project labels | ✅ done 2026-12-10 |
 | P3 | TechLead task packs on the board | planned |
 | P4 | Labels UI + filters + project views | planned |
 | P5 | Depends on | planned |
@@ -163,7 +163,26 @@ must follow.
 
 ---
 
-## P2. Repo modes, runtime repos, project labels
+## P2. Repo modes, runtime repos, project labels ✅
+
+Built as below, with these specifics:
+
+- `repo_mode` and `repos:` live in the note. Each repo is one JSON line in fixed key order (valid
+  YAML, no parser needed): name, role, projectId, workspaceId, path, branch, reason, addedBy, links.
+- `default` mode picks the board's default project at creation; with no default the ticket runs as
+  `none` and the drawer says so.
+- Starting a project ticket records its primary repo with the new worktree's path and branch.
+- MCP `list_repos`, `add_repo` (reason required, idempotent by name or path, worktree without a
+  second agent), `link_repo` (http(s) only, repo must be on the ticket).
+- Panel: `ticket.repo.add` / `ticket.repo.remove` (primary can't be removed) / `ticket.link.add` /
+  `ticket.link.remove`; Repos section in the drawer; repo chips and a PR marker on cards; "Board
+  default (…)" in the new-ticket project picker.
+- A removed linked worktree is forgotten; the run goes on. Linked worktrees no longer show as
+  untracked sessions.
+- Not built: moving a ticket to another project after creation (it would change the key and the
+  note's folder). Create a new ticket instead.
+- Tests 13/13, `orca plugin check .` ok, live smoke test against the vault (repo add, refusal hint,
+  PR link in the note), test ticket deleted.
 
 ### Orca host API limits (checked in the plugin typings)
 

@@ -5,13 +5,14 @@
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
-import type { Board, Priority, Ticket } from '../protocol'
+import type { Board, Priority, RepoMode, Ticket, TicketRepo } from '../protocol'
 
 export const TICKETS_DIR = 'tickets'
 export const NO_PROJECT = 'no-project'
 const INDEX_NOTE = '0. tickets - index.md'
 const NOTE_FILE = /^(\d+)\. ([a-z]{1,3}) - (.+)\.md$/
 const PRIORITIES: Priority[] = ['none', 'low', 'medium', 'high', 'urgent']
+const REPO_MODES: RepoMode[] = ['none', 'default', 'manual']
 
 /** Tests set TICKET_BOARD_VAULT to a temp dir; Orca's worker env never has it. */
 export const defaultVaultPath = () => process.env.TICKET_BOARD_VAULT || join(homedir(), 'Documents', 'brain')
@@ -103,6 +104,35 @@ const q = (s: string) => (PLAIN.test(s) && !/^(true|false|null|yes|no|on|off)$/i
 const scalar = (key: string, v: string): Block => ({ key, lines: [v ? `${key}: ${q(v)}` : `${key}:`] })
 const flow = (key: string, v: string[]): Block => ({ key, lines: [`${key}: [${v.map(q).join(', ')}]`] })
 const blockList = (key: string, v: string[]): Block => ({ key, lines: v.length ? [`${key}:`, ...v.map((x) => `  - ${q(x)}`)] : [`${key}: []`] })
+/** One JSON object per item: valid YAML flow mappings, and no YAML parser needed to read them back. */
+const jsonList = (key: string, v: object[]): Block => ({ key, lines: v.length ? [`${key}:`, ...v.map((x) => `  - ${JSON.stringify(x)}`)] : [`${key}: []`] })
+
+/** Fixed key order, so a note's repos lines only change when a value does. */
+const repoLine = (r: TicketRepo) => ({
+  name: r.name,
+  role: r.role,
+  projectId: r.projectId,
+  workspaceId: r.workspaceId,
+  path: r.path,
+  branch: r.branch,
+  ...(r.reason ? { reason: r.reason } : {}),
+  addedBy: r.addedBy,
+  links: r.links
+})
+
+function reposOf(v: string | string[] | null): TicketRepo[] {
+  const out: TicketRepo[] = []
+  for (const item of list(v)) {
+    try {
+      const r = JSON.parse(item)
+      if (r && typeof r.name === 'string')
+        out.push({ projectId: null, workspaceId: null, path: null, branch: null, links: [], addedBy: { kind: 'person' }, ...r, role: r.role === 'primary' ? 'primary' : 'linked' })
+    } catch {
+      // a hand-written entry that is not JSON: ignored, and dropped on the next board write
+    }
+  }
+  return out
+}
 
 function setBlock(blocks: Block[], b: Block, after?: string): void {
   const i = blocks.findIndex((x) => x.key === b.key)
@@ -139,7 +169,7 @@ const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').repla
 // ── read ───────────────────────────────────────────────────────────────────────────────────
 
 /** What a note defines. Merged over the runtime ticket by key (store.ts). */
-export type NoteDef = Pick<Ticket, 'key' | 'title' | 'description' | 'stageId' | 'priority' | 'agent' | 'project' | 'summary' | 'notePath'> & {
+export type NoteDef = Pick<Ticket, 'key' | 'title' | 'description' | 'stageId' | 'priority' | 'agent' | 'project' | 'repoMode' | 'repos' | 'summary' | 'notePath'> & {
   createdAt: number
 }
 
@@ -163,6 +193,7 @@ export async function readNotes(board: Board): Promise<NoteDef[]> {
       // A note made by hand (or before this board knew the folder) teaches the folder's prefix.
       if (dir.name !== NO_PROJECT && !board.prefixes[dir.name]) board.prefixes[dir.name] = key.replace(/-\d+$/, '')
       const priority = str(valueOf(blocks, 'priority')) as Priority
+      const repoMode = str(valueOf(blocks, 'repo_mode')) as RepoMode
       out.push({
         key,
         notePath,
@@ -172,6 +203,8 @@ export async function readNotes(board: Board): Promise<NoteDef[]> {
         priority: PRIORITIES.includes(priority) ? priority : 'none',
         agent: str(valueOf(blocks, 'agent')) || null,
         project,
+        repoMode: REPO_MODES.includes(repoMode) ? repoMode : project ? 'manual' : 'none',
+        repos: reposOf(valueOf(blocks, 'repos')),
         createdAt: info.birthtimeMs || info.mtimeMs
       })
     }
@@ -198,8 +231,10 @@ export async function writeNote(board: Board, t: Ticket): Promise<void> {
   setBlock(blocks, scalar('board_stage', t.stageId), 'status')
   setBlock(blocks, scalar('priority', t.priority), 'board_stage')
   setBlock(blocks, scalar('agent', t.agent ?? ''), 'priority')
-  if (t.project) setBlock(blocks, scalar('project', t.project), 'agent')
+  setBlock(blocks, scalar('repo_mode', t.repoMode), 'depends_on')
+  if (t.project) setBlock(blocks, scalar('project', t.project), 'repo_mode')
   else if (blocks.some((b) => b.key === 'project')) blocks.splice(blocks.findIndex((b) => b.key === 'project'), 1)
+  setBlock(blocks, jsonList('repos', t.repos.map(repoLine)), t.project ? 'project' : 'repo_mode')
   if (t.notePath && t.notePath !== notePath && oldFile) {
     // Renamed (status letter): keep the old stem resolvable, as the vault rules ask.
     const alias = `${oldFile.replace(/\.md$/, '')} · tickets/${folder}`
@@ -227,8 +262,9 @@ function newBlocks(t: Ticket, folder: string, letter: string, slug: string): Blo
     scalar('priority', t.priority),
     flow('labels', []),
     flow('depends_on', []),
-    scalar('repo_mode', t.project ? 'manual' : 'none'),
+    scalar('repo_mode', t.repoMode),
     ...(t.project ? [scalar('project', t.project)] : []),
+    jsonList('repos', t.repos.map(repoLine)),
     scalar('approval', 'hitl'),
     scalar('agent', t.agent ?? ''),
     scalar('updated', today()),

@@ -18,15 +18,46 @@ function newVault(): string {
 const notes = (vault: string, folder: string) => readdirSync(join(vault, 'tickets', folder)).sort()
 const note = (vault: string, path: string) => readFileSync(join(vault, path), 'utf8')
 
-const PROJECTS = { projects: [{ id: 'proj-1', name: 'app', kind: 'git', hostId: 'local', path: '/r/app' }], truncated: false }
+const PROJECTS = {
+  projects: [
+    { id: 'proj-1', name: 'app', kind: 'git', hostId: 'local', path: '/r/app' },
+    { id: 'proj-2', name: 'api', kind: 'git', hostId: 'local', path: '/r/api' }
+  ],
+  truncated: false
+}
+
+/** Calls one MCP tool over the worker's real HTTP server; returns the text and whether it is an error. */
+async function mcpClient(worker: { logs: readonly string[] }) {
+  await new Promise((r) => setTimeout(r, 50))
+  const port = worker.logs.map((l) => /MCP listening on 127\.0\.0\.1:(\d+)/.exec(l)?.[1]).find(Boolean)
+  assert.ok(port, `no listen log in ${JSON.stringify(worker.logs)}`)
+  let id = 0
+  return async (name: string, args: Record<string, unknown>) => {
+    const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } })
+    })
+    const { result } = await res.json()
+    return { text: result.content[0].text as string, error: result.isError === true }
+  }
+}
 
 async function setup() {
   const vault = newVault()
+  let created = 0
   const host = mockHost({
     results: {
       'project.list': () => PROJECTS,
-      'workspace.list': () => ({ workspaces: [{ id: 'w-vault', kind: 'worktree', name: 'vault', projectId: 'proj-v', path: vault, branch: 'main', hostId: 'local' }], truncated: false }),
-      'workspace.create': () => ({ workspaceId: 'ws-1', terminalId: 'term-1' }),
+      'workspace.list': () => ({
+        workspaces: [
+          { id: 'w-vault', kind: 'worktree', name: 'vault', projectId: 'proj-v', path: vault, branch: 'main', hostId: 'local' },
+          { id: 'ws-1', kind: 'worktree', name: 'app-1', projectId: 'proj-1', path: '/w/app-1', branch: 'app-1-fix', hostId: 'local' },
+          { id: 'ws-2', kind: 'worktree', name: 'api-1', projectId: 'proj-2', path: '/w/api-1', branch: 'app-1-fix', hostId: 'local' }
+        ],
+        truncated: false
+      }),
+      'workspace.create': () => ({ workspaceId: `ws-${++created}`, terminalId: `term-${created}` }),
       'agent.launch': () => ({ terminalId: 'term-v' }),
       'terminal.sendText': () => ({ accepted: true }),
       'notifications.show': () => ({ delivered: true }),
@@ -267,4 +298,77 @@ test('prompts and typed comments stay within Orca’s 4096-character limit', asy
   } finally {
     await worker.deactivate() // closes the MCP server even when an assert fails
   }
+})
+
+test('repo modes: none, the board default, or a picked project', async () => {
+  const { worker, boardId, vault } = await setup() // board default = proj-1 (app)
+  const byDefault = await worker.request('ticket.create', { boardId, title: 'Uses the default', repoMode: 'default' })
+  assert.deepEqual([byDefault.project, byDefault.repoMode, byDefault.key], ['app', 'default', 'APP-2'])
+  const picked = await worker.request('ticket.create', { boardId, title: 'Picked', project: 'api' })
+  assert.deepEqual([picked.project, picked.repoMode], ['api', 'manual'])
+  const none = await worker.request('ticket.create', { boardId, title: 'Investigate' })
+  assert.deepEqual([none.project, none.repoMode, none.notePath], [null, 'none', 'tickets/no-project/1. o - investigate.md'])
+  assert.match(note(vault, byDefault.notePath!), /\nrepo_mode: default\nproject: app\nrepos: \[\]\n/)
+
+  await worker.request('board.update', { boardId, patch: { projectId: null } })
+  const noDefault = await worker.request('ticket.create', { boardId, title: 'No default yet', repoMode: 'default' })
+  assert.deepEqual([noDefault.project, noDefault.repoMode], [null, 'default']) // runs as none
+  await worker.deactivate()
+})
+
+test('starting records the primary repo; agents add repos with a reason and link PRs', async () => {
+  const { host, worker, boardId, ticket, vault } = await setup()
+  await worker.request('ticket.move', { ticketId: ticket.id, stageId: 'progress' })
+  let t = (await worker.request('board.get', { boardId })).tickets.find((x) => x.id === ticket.id) as Ticket
+  assert.deepEqual(t.repos.map((r) => [r.name, r.role, r.workspaceId, r.path, r.branch]), [['app', 'primary', 'ws-1', '/w/app-1', 'app-1-fix']])
+
+  const call = await mcpClient(worker)
+  assert.match((await call('list_repos', { key: 'APP-1' })).text, /- api: \/r\/api[\s\S]*- app \(primary\): path \/w\/app-1/)
+  const noReason = await call('add_repo', { key: 'APP-1', repo: 'api' })
+  assert.ok(noReason.error)
+  assert.match(noReason.text, /reason is required/)
+  const unknown = await call('add_repo', { key: 'APP-1', repo: 'billing', reason: 'x' })
+  assert.match(unknown.text, /orca repo add --path/)
+
+  const added = await call('add_repo', { key: 'APP-1', repo: 'api', reason: 'The login API returns the 500' })
+  assert.equal(added.error, false)
+  assert.deepEqual(JSON.parse(added.text).path, '/w/api-1')
+  const creates = host.callsOf('workspace.create') as { projectId: string; agent?: string }[]
+  assert.deepEqual(creates.map((c) => [c.projectId, c.agent]), [['proj-1', 'claude'], ['proj-2', undefined]]) // no second agent
+  await call('add_repo', { key: 'APP-1', repo: '/r/api', reason: 'again' }) // by path, idempotent
+  assert.equal(host.callsOf('workspace.create').length, 2)
+
+  assert.ok((await call('link_repo', { key: 'APP-1', repo: 'api', kind: 'pr', url: 'javascript:alert(1)' })).error)
+  assert.ok((await call('link_repo', { key: 'APP-1', repo: 'billing', kind: 'pr', url: 'https://x.test/1' })).error)
+  assert.equal((await call('link_repo', { key: 'APP-1', repo: 'api', kind: 'pr', url: 'https://github.test/acme/api/pull/7', title: 'Fix 500' })).error, false)
+
+  t = (await worker.request('board.get', { boardId })).tickets.find((x) => x.id === ticket.id) as Ticket
+  const api = t.repos.find((r) => r.name === 'api')!
+  assert.deepEqual([api.role, api.reason, api.addedBy.kind, api.links.map((l) => [l.kind, l.url])], ['linked', 'The login API returns the 500', 'agent', [['pr', 'https://github.test/acme/api/pull/7']]])
+  // Repos live in the note as one JSON line each, and read back.
+  assert.match(note(vault, t.notePath!), /\nrepos:\n  - \{"name":"app","role":"primary","projectId":"proj-1","workspaceId":"ws-1","path":"\/w\/app-1","branch":"app-1-fix",[^\n]*\n  - \{"name":"api","role":"linked"[^\n]*"reason":"The login API returns the 500"/)
+  assert.match((await call('get_ticket', { key: 'APP-1' })).text, /## Repos\n- app \(primary\)[\s\S]*- api \(linked\)[\s\S]*pr https:\/\/github\.test\/acme\/api\/pull\/7/)
+
+  // The linked worktree removed: forgotten, the run goes on.
+  await worker.emit('workspace.removed', { workspaceId: 'ws-2', kind: 'worktree', path: '/w/api-1' })
+  t = (await worker.request('board.get', { boardId })).tickets.find((x) => x.id === ticket.id) as Ticket
+  assert.deepEqual([t.repos[1].workspaceId, t.repos[1].path, t.run?.endedAt], [null, null, null])
+  await worker.deactivate()
+})
+
+test('a person adds and removes repos and links; the primary stays', async () => {
+  const { worker, boardId, ticket } = await setup()
+  await worker.request('ticket.move', { ticketId: ticket.id, stageId: 'progress' })
+  let t = await worker.request('ticket.repo.add', { ticketId: ticket.id, repo: 'api' })
+  assert.deepEqual(t.repos.map((r) => [r.name, r.workspaceId]), [['app', 'ws-1'], ['api', null]])
+  t = await worker.request('ticket.link.add', { ticketId: ticket.id, repo: 'app', kind: 'branch', url: 'https://github.test/acme/app/tree/app-1-fix' })
+  assert.equal(t.repos[0].links.length, 1)
+  t = await worker.request('ticket.link.remove', { ticketId: ticket.id, repo: 'app', url: 'https://github.test/acme/app/tree/app-1-fix' })
+  assert.equal(t.repos[0].links.length, 0)
+  await assert.rejects(worker.request('ticket.repo.remove', { ticketId: ticket.id, repo: 'app' }), /primary repo cannot be removed/)
+  t = await worker.request('ticket.repo.remove', { ticketId: ticket.id, repo: 'api' })
+  assert.deepEqual(t.repos.map((r) => r.name), ['app'])
+  const prompt = (await worker.request('board.get', { boardId })).tickets[0] as Ticket
+  assert.equal(prompt.repos.length, 1)
+  await worker.deactivate()
 })

@@ -3,7 +3,8 @@
 import { createServer, type Server } from 'node:http'
 import type { Board, TaskItem, TaskStatus, Ticket } from '../protocol'
 import { fail, newId, text } from './store'
-import { moveToReview, systemComment, type Ctx } from './runs'
+import { moveToReview, slug, systemComment, type Ctx } from './runs'
+import { addLink, findProject, LINK_KINDS, linkFrom, repoOf, reposMarkdown, upsertRepo, worktreeOf } from './repos'
 
 const VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 const STATUSES: TaskStatus[] = ['todo', 'doing', 'done', 'skipped', 'failed']
@@ -51,13 +52,31 @@ export const TOOLS = [
       ['title']
     )
   },
-  { name: 'complete_ticket', description: 'Finish the ticket with a summary of what you did; it moves to review.', inputSchema: obj({ summary: { type: 'string', maxLength: 20000 } }, ['summary']) }
+  { name: 'complete_ticket', description: 'Finish the ticket with a summary of what you did; it moves to review.', inputSchema: obj({ summary: { type: 'string', maxLength: 20000 } }, ['summary']) },
+  { name: 'list_repos', description: 'The Git repos Orca knows (name, path), and the repos this ticket already has.', inputSchema: obj({}, []) },
+  {
+    name: 'add_repo',
+    description: 'When the ticket needs code in a repo it does not have yet: creates a worktree of that repo for this ticket and returns its path. Work there. Only repos list_repos shows.',
+    inputSchema: obj(
+      { repo: { type: 'string', description: 'Repo name or path from list_repos' }, reason: { type: 'string', maxLength: 1000, description: 'Which part of the ticket needs code in this repo' } },
+      ['repo', 'reason']
+    )
+  },
+  {
+    name: 'link_repo',
+    description: 'Attach a branch, PR, commit or issue link to one of the ticket\'s repos. Link every PR you open.',
+    inputSchema: obj(
+      { repo: { type: 'string' }, kind: { type: 'string', enum: LINK_KINDS }, url: { type: 'string', maxLength: 2000 }, title: { type: 'string', maxLength: 200 } },
+      ['repo', 'kind', 'url']
+    )
+  }
 ]
 
 type Args = Record<string, unknown>
 
 function ticketMarkdown(t: Ticket): string {
-  const lines = [`# ${t.key}: ${t.title}`, '', t.description || '(no description)']
+  const lines = [`# ${t.key}: ${t.title}`, '', `Project: ${t.project ?? 'none (the vault)'}`, '', t.description || '(no description)']
+  if (t.repos.length) lines.push('', '## Repos', reposMarkdown(t))
   if (t.tasks.length) lines.push('', '## Tasks', ...t.tasks.map((x) => `- [${x.status}] (${x.id}) ${x.title}${x.note ? ` — ${x.note}` : ''}`))
   if (t.questions.length)
     lines.push('', '## Questions', ...t.questions.map((q) => `- (${q.status}) ${q.title}${q.answer ? ` → ${q.answer.choice ?? ''} ${q.answer.text ?? ''}`.trimEnd() : ''}`))
@@ -72,6 +91,13 @@ async function callTool(ctx: Ctx, name: string, args: Args): Promise<string> {
   const k = text(args.key, 'key', 40).toUpperCase()
   const edit = <T>(fn: (t: Ticket, board: Board, tickets: Ticket[]) => T) => ctx.store.editTicket((t) => t.key === k, fn, `No ticket ${k}`)
   const agentOf = (t: Ticket) => t.run?.agent ?? t.agent ?? 'agent'
+  const find = async () => {
+    for (const { tickets } of await ctx.store.all()) {
+      const t = tickets.find((x) => x.key === k)
+      if (t) return t
+    }
+    fail(`No ticket ${k}`)
+  }
   switch (name) {
     case 'get_ticket': {
       for (const { tickets } of await ctx.store.all()) {
@@ -122,6 +148,36 @@ async function callTool(ctx: Ctx, name: string, args: Args): Promise<string> {
       })
       ctx.orca.host.call('notifications.show', { title: `${k} asks`, body: title }).catch(() => {})
       return JSON.stringify({ questionId: id, note: 'Stop now and wait; the answer will be typed into this terminal.' })
+    }
+    case 'list_repos': {
+      const { projects } = await ctx.orca.host.call('project.list', {})
+      const t = await find()
+      const known = projects.filter((p) => p.kind === 'git' && !p.hidden).map((p) => `- ${p.name}: ${p.path}`)
+      return [`Repos Orca knows:`, ...(known.length ? known : ['(none)']), '', `This ticket's repos:`, reposMarkdown(t) || '(none)'].join('\n')
+    }
+    case 'add_repo': {
+      const repo = text(args.repo, 'repo', 1000)
+      const reason = text(args.reason, 'reason', 1000)
+      const project = await findProject(ctx, repo)
+      const t = await find()
+      const have = repoOf(t, project.name)
+      if (have?.workspaceId) return JSON.stringify({ repo: have.name, path: have.path, branch: have.branch, note: 'Already on this ticket; work in this path.' })
+      const created = await ctx.orca.host.call('workspace.create', { projectId: project.id, name: `${t.key.toLowerCase()}-${slug(t.title)}`.replace(/-$/, '') })
+      const where = await worktreeOf(ctx, created.workspaceId)
+      const r = await edit((t) => {
+        const r = upsertRepo(t, { name: project.name, projectId: project.id, role: 'linked', workspaceId: created.workspaceId, ...where, addedBy: { kind: 'agent', agent: agentOf(t) }, reason })
+        t.comments.push(systemComment(`Agent added repo **${project.name}**${where.branch ? ` (branch \`${where.branch}\`)` : ''}: ${reason}`))
+        return r
+      })
+      return JSON.stringify({ repo: r.name, path: r.path, branch: r.branch, note: 'Work in this path. Call link_repo for each PR you open.' })
+    }
+    case 'link_repo': {
+      const repo = text(args.repo, 'repo', 1000)
+      return edit((t) => {
+        const r = repoOf(t, repo) ?? t.repos.find((x) => x.path === repo) ?? fail(`${repo} is not on ${k}; call add_repo first. Its repos: ${t.repos.map((x) => x.name).join(', ') || 'none'}`)
+        addLink(r, linkFrom(args, { kind: 'agent', agent: agentOf(t) }))
+        return 'ok'
+      })
     }
     case 'complete_ticket': {
       const summary = text(args.summary, 'summary', 20000)

@@ -208,3 +208,10 @@ time { font-size: 10px; color: var(--muted-fg); }
 .column.sessions { background: transparent; border: 1px dashed var(--border); }
 .session-card { cursor: grab; }
 .session-hint { padding: 4px 10px 8px; font-size: 11px; }
+.repos { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.repo { padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; display: flex; flex-direction: column; gap: 4px; }
+.repo .row, .repos > .row { gap: 6px; align-items: center; }
+.links { display: flex; flex-wrap: wrap; gap: 4px; }
+.link-chip { display: inline-flex; align-items: center; gap: 2px; font-size: 11px; padding: 0 2px 0 6px; border-radius: 999px; background: var(--muted); }
+.link-chip a { color: inherit; }
+.small-input { font-size: 12px; padding: 2px 6px; }

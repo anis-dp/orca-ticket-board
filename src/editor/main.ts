@@ -1,6 +1,6 @@
 // The board editor for *.board files. The file only points at a board ({"board":"b_…"}); the
 // board itself lives in the worker, reached through orca.plugin.request (see src/protocol.ts).
-import type { AgentKind, Board, BoardFile, BoardSnapshot, Priority, Question, RunState, Stage, Ticket } from '../protocol'
+import type { AgentKind, Board, BoardFile, BoardSnapshot, Priority, Question, RepoLinkKind, RunState, Stage, Ticket } from '../protocol'
 import { renderMarkdown } from './markdown'
 
 // ── tiny DOM helpers (text children are text nodes: never parsed as HTML) ──────────────────
@@ -374,7 +374,8 @@ function renderCard(t: Ticket, stageIndex: number) {
     h(
       'span',
       { class: 'card-meta' },
-      t.project ? h('span', { class: 'project-chip', title: `Orca project ${t.project}` }, t.project) : null,
+      ...[...new Set([t.project, ...t.repos.map((r) => r.name)].filter((x): x is string => !!x))].map((name) => h('span', { class: 'project-chip', title: `Orca project ${name}` }, name)),
+      t.repos.some((r) => r.links.some((l) => l.kind === 'pr')) ? h('span', { class: 'muted', title: 'Has a pull request' }, '⇅') : null,
       t.run || t.agent ? h('span', { class: 'agent-badge' }, agentOf(t)) : null,
       t.tasks.length ? h('span', { class: `tasks${done === t.tasks.length ? ' all' : ''}`, title: 'Tasks done' }, `☑ ${done}/${t.tasks.length}`) : null,
       t.comments.length ? h('span', { class: 'muted', title: 'Comments' }, `💬 ${t.comments.length}`) : null
@@ -497,6 +498,8 @@ function renderDrawer() {
     { class: 'pane left' },
     h('div', { class: 'drawer-head' }, h('span', { class: 'mono key' }, t.key), title, h('button', { class: 'icon', 'aria-label': 'Close ticket', title: 'Close (Esc)', onclick: closeDrawer }, '×')),
     renderDescription(t),
+    h('h2', {}, 'Repos'),
+    renderRepos(t),
     h('h2', {}, 'Thread'),
     renderThread(t),
     renderComposer(t)
@@ -556,6 +559,48 @@ function renderDescription(t: Ticket) {
   }
   editingDescription ? edit() : view()
   return box
+}
+
+const LINK_ICON: Record<RepoLinkKind, string> = { pr: '⇅ PR', branch: '⑂ branch', commit: '● commit', issue: '◎ issue', other: '↗ link' }
+
+function renderRepos(t: Ticket) {
+  const edit = (name: Parameters<typeof req>[0], data: object) => void req(name, { ticketId: t.id, ...data }).then(patchTicket)
+  const rows = t.repos.map((r) =>
+    h(
+      'div',
+      { class: 'repo' },
+      h(
+        'div',
+        { class: 'row' },
+        h('strong', {}, r.name),
+        h('span', { class: 'muted small' }, r.role === 'primary' ? 'primary' : r.addedBy.kind === 'agent' ? 'added by agent' : 'linked'),
+        r.branch ? h('span', { class: 'mono small', title: r.path ?? '' }, r.branch) : h('span', { class: 'muted small' }, 'no worktree yet'),
+        h('span', { class: 'grow' }),
+        r.role === 'linked' ? h('button', { class: 'small', title: 'Remove from ticket (the worktree stays)', onclick: () => edit('ticket.repo.remove', { repo: r.name }) }, 'Remove') : null
+      ),
+      r.reason ? h('div', { class: 'muted small' }, r.reason) : null,
+      r.links.length
+        ? h(
+            'div',
+            { class: 'links' },
+            ...r.links.map((l) =>
+              h('span', { class: 'link-chip' }, h('a', { href: l.url, target: '_blank', rel: 'noreferrer' }, `${LINK_ICON[l.kind]} ${l.title ?? l.url.replace(/^https?:\/\//, '')}`), h('button', { class: 'icon', 'aria-label': 'Remove link', onclick: () => edit('ticket.link.remove', { repo: r.name, url: l.url }) }, '×'))
+            )
+          )
+        : null
+    )
+  )
+  const repoName = h('input', { placeholder: 'repo name', maxlength: 200, class: 'small-input' })
+  const url = h('input', { placeholder: 'https://… (PR, branch, issue)', maxlength: 2000, class: 'small-input grow' })
+  const kind = h('select', { class: 'small-input' }, ...(['pr', 'branch', 'commit', 'issue', 'other'] as RepoLinkKind[]).map((k) => h('option', { value: k }, k)))
+  const target = h('select', { class: 'small-input' }, ...t.repos.map((r) => h('option', { value: r.name }, r.name)))
+  return h(
+    'div',
+    { class: 'repos' },
+    t.repos.length ? h('div', {}, ...rows) : h('p', { class: 'muted small' }, t.project ? `${t.project} — gets its worktree when the agent starts.` : t.repoMode === 'default' ? 'No repo (the board has no default project). The agent runs in the vault.' : 'No repo. The agent runs in the vault and adds repos if the work needs code.'),
+    h('div', { class: 'row' }, repoName, h('button', { class: 'small', onclick: () => repoName.value.trim() && edit('ticket.repo.add', { repo: repoName.value.trim() }) }, '+ repo')),
+    t.repos.length ? h('div', { class: 'row' }, target, kind, url, h('button', { class: 'small', onclick: () => url.value.trim() && edit('ticket.link.add', { repo: target.value, kind: kind.value, url: url.value.trim() }) }, '+ link')) : null
+  )
 }
 
 function renderThread(t: Ticket) {
@@ -755,6 +800,8 @@ function dialog(title: string, body: Child[], onsubmit: (form: HTMLFormElement) 
   return { dlg, submit }
 }
 
+const DEFAULT = '\u0000default' // project picker value for "Board default (…)"
+
 function openCreateDialog() {
   if (!snap) return
   const s = snap
@@ -763,11 +810,12 @@ function openCreateDialog() {
   const project = h('select', {}, h('option', { value: '' }, 'No project (runs in the vault)'))
   project.onchange = () => (v.project = project.value)
   void req('projects.list').then(({ projects }: { projects: { id: string; name: string; path: string }[] }) => {
-    const fallback = projects.find((p) => p.id === s.board.projectId)?.name ?? ''
-    v.project = fallback
+    const fallback = projects.find((p) => p.id === s.board.projectId)?.name
+    v.project = fallback ? DEFAULT : ''
     project.replaceChildren(
       h('option', { value: '', selected: !fallback }, 'No project (runs in the vault)'),
-      ...projects.map((p) => h('option', { value: p.name, selected: p.name === fallback, title: p.path }, p.name))
+      ...(fallback ? [h('option', { value: DEFAULT, selected: true }, `Board default (${fallback})`)] : []),
+      ...projects.map((p) => h('option', { value: p.name, title: p.path }, p.name))
     )
   }, () => {})
   const title = h('input', { required: true, maxlength: 200, autocomplete: 'off' })
@@ -787,7 +835,8 @@ function openCreateDialog() {
       )
     ],
     async () => {
-      const t: Ticket = await req('ticket.create', { boardId: s.board.id, title: title.value.trim(), description: desc.value, stageId: v.stageId, priority: v.priority, agent: v.agent || null, project: v.project || null })
+      const repo = v.project === DEFAULT ? { repoMode: 'default' } : { project: v.project || null }
+      const t: Ticket = await req('ticket.create', { boardId: s.board.id, title: title.value.trim(), description: desc.value, stageId: v.stageId, priority: v.priority, agent: v.agent || null, ...repo })
       setSnap({ ...snap!, tickets: [...snap!.tickets.filter((x) => x.id !== t.id), t] })
     }
   )

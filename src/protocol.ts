@@ -50,6 +50,33 @@ export interface AgentRun {
 
 export type Author = { kind: 'person' } | { kind: 'agent'; agent: AgentKind } | { kind: 'system' }
 
+/** How the ticket's primary repo was chosen: none (runs in the vault), the board default, or picked. */
+export type RepoMode = 'none' | 'default' | 'manual'
+
+export type RepoLinkKind = 'branch' | 'pr' | 'commit' | 'issue' | 'other'
+export interface RepoLink {
+  kind: RepoLinkKind
+  url: string // http(s) only
+  title?: string
+  at: number
+  by: Author
+}
+
+/** A repo the ticket touches. `primary` is where its agent starts; agents add `linked` ones with add_repo. */
+export interface TicketRepo {
+  name: string // Orca project name
+  projectId: string | null
+  role: 'primary' | 'linked'
+  /** The ticket's worktree of this repo, once created. */
+  workspaceId: string | null
+  path: string | null
+  branch: string | null
+  links: RepoLink[]
+  addedBy: Author
+  /** Why the agent added it (required from agents). */
+  reason?: string
+}
+
 export interface Comment {
   id: string
   author: Author
@@ -83,8 +110,11 @@ export interface Ticket {
   id: string // 't_' + random
   boardId: string
   key: string // 'TB-12'
-  /** Orca project (repo) name; null = no project (the agent runs in the vault). */
+  /** Orca project (repo) name; null = no project (the agent runs in the vault). Decides the note's folder. */
   project: string | null
+  repoMode: RepoMode
+  /** Primary + linked repos with their worktrees and links (note frontmatter `repos:`). */
+  repos: TicketRepo[]
   /** Note path relative to board.vaultPath; null until first written. */
   notePath: string | null
   title: string
@@ -154,7 +184,8 @@ declare module 'orca' {
     'projects.list': { output: { projects: { id: string; name: string; path: string }[] } }
 
     'ticket.create': {
-      input: { boardId: string; title: string; description?: string; stageId?: string; priority?: Priority; agent?: AgentKind | null; project?: string | null }
+      /** project: null = none; undefined with repoMode 'default' = the board's default project. */
+      input: { boardId: string; title: string; description?: string; stageId?: string; priority?: Priority; agent?: AgentKind | null; project?: string | null; repoMode?: RepoMode }
       output: Ticket
     }
     'ticket.update': {
@@ -169,6 +200,12 @@ declare module 'orca' {
     'question.answer': { input: { ticketId: string; questionId: string; choice?: string; text?: string }; output: Ticket }
     /** Start / restart the agent by hand (same as moving into the trigger stage). */
     'run.start': { input: { ticketId: string }; output: Ticket }
+    /** A person adds a repo to the ticket (no worktree yet; the agent's add_repo creates one). */
+    'ticket.repo.add': { input: { ticketId: string; repo: string }; output: Ticket }
+    /** Remove a linked repo from the ticket (its worktree stays). The primary cannot be removed. */
+    'ticket.repo.remove': { input: { ticketId: string; repo: string }; output: Ticket }
+    'ticket.link.add': { input: { ticketId: string; repo: string; kind: RepoLinkKind; url: string; title?: string }; output: Ticket }
+    'ticket.link.remove': { input: { ticketId: string; repo: string; url: string }; output: Ticket }
     /** Open the ticket's vault note in Orca. */
     'note.open': { input: { ticketId: string }; output: { ok: true } }
     /** Show the run's workspace + terminal in Orca. */
@@ -198,6 +235,9 @@ declare module 'orca' {
 //   ask_question    { key, title, body?, options?, allowText? } → { questionId }; the answer arrives
 //                    later typed into the agent's terminal. Agent should stop and wait.
 //   complete_ticket { key, summary }                         → summary stored, ticket → review stage
+//   list_repos      { key }                                  → Orca git projects + the ticket's repos
+//   add_repo        { key, repo, reason }                    → worktree of that repo for the ticket; its path
+//   link_repo       { key, repo, kind, url, title? }         → a branch/PR/commit/issue link on one of its repos
 
 export const MCP_PORT = 47831
 export const MCP_URL = `http://127.0.0.1:${MCP_PORT}/mcp`

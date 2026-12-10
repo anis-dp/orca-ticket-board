@@ -7,14 +7,8 @@ import type { Board, RunState, Session, Ticket } from '../protocol'
 import { fail, newId, placeInColumn, text } from './store'
 import { AGENTS, isActive, startRun, vaultWorkspace, type Ctx } from './runs'
 import { nextKey } from './vault'
+import { listWorkspaces, sameWorkspace } from './repos'
 
-type WorkspaceRow = { id: string; kind: string; name: string; projectId?: string | null; path: string; branch: string | null; hostId: string | null; status?: { state: Session['state'] } }
-
-const listWorkspaces = async (ctx: Ctx): Promise<WorkspaceRow[]> =>
-  ((await ctx.orca.host.call('workspace.list', { includeStatus: true })) as { workspaces: WorkspaceRow[] }).workspaces
-
-/** A ticket's run and a workspace.list row may name the same worktree differently; compare loosely. */
-const sameWorkspace = (a: string, b: string) => a === b || a.endsWith(`:${b}`) || b.endsWith(`:${a}`)
 
 async function projectOf(ctx: Ctx, projectId: string) {
   const { projects } = await ctx.orca.host.call('project.list', {})
@@ -25,7 +19,8 @@ export async function sessionsFor(ctx: Ctx, board: Board, tickets: Ticket[]): Pr
   if (!board.projectId) return []
   try {
     const project = await projectOf(ctx, board.projectId)
-    const owned = tickets.map((t) => t.run?.workspaceId).filter(Boolean) as string[]
+    // A ticket owns its run's workspace and every repo worktree it made.
+    const owned = tickets.flatMap((t) => [t.run?.workspaceId, ...t.repos.map((r) => r.workspaceId)]).filter(Boolean) as string[]
     return (await listWorkspaces(ctx))
       .filter((w) => w.kind === 'worktree' && w.projectId === board.projectId && w.path !== project.path)
       .filter((w) => !owned.some((id) => sameWorkspace(id, w.id)))
@@ -65,6 +60,8 @@ export async function adoptSession(ctx: Ctx, input: { boardId: string; workspace
     const now = Date.now()
     const ticket: Ticket = {
       id: newId('t_'), boardId, key: nextKey(board, tickets, project), project, notePath: null,
+      repoMode: project ? 'manual' : 'none',
+      repos: project ? [{ name: project, projectId: row.projectId ?? null, role: 'primary', workspaceId, path: row.path, branch: row.branch, links: [], addedBy: { kind: 'person' } }] : [],
       title: row.name, description: `Session \`${row.name}\`${row.branch ? ` on branch \`${row.branch}\`` : ''}.`,
       stageId: input.stageId, priority: 'none', agent: agent?.agent ?? null, position: 0, createdAt: now, updatedAt: now,
       run: { agent: agent?.agent ?? board.defaultAgent, workspaceId, terminalId: agent?.terminalId ?? null, state: RUN_FROM[row.status?.state ?? 'inactive'], startedAt: now, stateAt: now, endedAt: null },
