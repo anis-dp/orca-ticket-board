@@ -1,0 +1,346 @@
+# Ticket Board fork — extension plan
+
+Fork: `anis-dp/orca-ticket-board` (from `DixitRam/orca-ticket-board` v0.1.2, MIT). Changes stay in
+this fork; nothing goes upstream.
+
+| Phase | Scope | Status |
+| --- | --- | --- |
+| P0 | Fork setup, replace the installed plugin | ✅ done 2026-12-10 |
+| P1 | One global board, tickets stored as vault notes (`brain/tickets/`) | planned |
+| P2 | Repo modes + runtime repos + project labels | planned |
+| P3 | TechLead task packs on the board | planned |
+| P4 | Labels UI + filters + project views | planned |
+| P5 | Depends on | planned |
+| P6 | Approval: automated (Claude Opus 5.5, medium) or HITL | planned |
+| P7 | README, screenshots, 0.2.0 tag | planned |
+
+All shapes start in `src/protocol.ts`, as that file's header asks.
+
+---
+
+## Decisions (Andrii, 2026-12-10)
+
+| # | Decision |
+| --- | --- |
+| D1 | **One global board.** It holds tickets with no project and tickets with projects. A ticket with a project also carries that project's label. Filtering the board to one project hides that project's label on the cards (it would be on every card). |
+| D2 | **Home for no-repo tickets is the vault.** Tickets are vault notes in a new `tickets/` folder: `tickets/<project>/<ticket note>`. The note format follows the TechLead work-task schema, and TechLead packs show on the board. |
+| D3 | **Automated reviewer:** Claude, model Opus 5.5 (`claude-opus-5-5`), effort medium. |
+| D4 | **Fork only.** No upstream PRs. |
+| D5 | **Agents may add repos** to a ticket when the work needs code in that repo. The ticket records why. |
+| D6 | `tickets/<project>/`: **`<project>` is the Orca project (repo) name**; `no-project/` for the rest. |
+| D7 | Vault schema updated: `tickets/` row in `AGENTS.md` and `AGENTS.schema.md` ownership tables, Ticket page type and frontmatter in `AGENTS.schema.md` (applied 2026-12-10). |
+| D8 | **Only the result goes into the note** (`## Outcome`). The thread stays in plugin storage. |
+
+---
+
+## P0. Fork setup ✅
+
+Done:
+
+- MCP server renamed `tickets` → `ticket-board`, port 47821 → **47831** (`src/protocol.ts`,
+  `src/worker/mcp.ts`, the prompt in `src/worker/runs.ts`, `orca-plugin.json`).
+- `orca-plugin.json`: version `0.2.0-dev`, author/repository/homepage → `anis-dp`.
+- `orca plugin validate .` passes; `orca plugin test .` 8/8 pass.
+- `dixitram.ticket-board` uninstalled (its storage held one test ticket, `BRAI-1 Start task test`).
+- Fork installed from the folder as **`local.ticket-board` 0.2.0-dev**, running; MCP answers
+  `initialize` on `http://127.0.0.1:47831/mcp` as `ticket-board`.
+
+Dev loop from here:
+
+- A folder install is pinned to its content hash. After code changes, either reinstall
+  (`orca plugin install ~/Documents/orca-plugins/orca-ticket-board --approve <new fingerprint>`)
+  or, while developing, `orca plugin disable local.ticket-board` and
+  `orca plugin dev watch ~/Documents/orca-plugins/orca-ticket-board`.
+- Before each commit: `orca plugin test .`, `orca plugin check .`.
+- `orca plugin types .` once, then extend `.orca/types/tsconfig.json`.
+- Once pushed to GitHub, install from `anis-dp/orca-ticket-board` instead of the folder.
+
+---
+
+## P1. One global board, tickets as vault notes
+
+### Today
+
+- Data lives in the plugin's storage: `board:<id>`, `tickets:<boardId>` (`src/worker/store.ts`).
+- `openBoard` (`src/worker/sessions.ts`) makes one board per focused project; its pointer file
+  sits in that project's `.git/ticket-board/`.
+
+### Target
+
+**Vault notes are the source of truth for ticket definitions. Plugin storage keeps runtime state.**
+
+| What | Where |
+| --- | --- |
+| Ticket definition: title, description, stage, priority, labels, depends on, repo mode, repos and links, approval mode, agent | Note frontmatter + body in the vault |
+| Runtime: agent run, thread (comments, questions, checklist), review rounds | Plugin storage, keyed by ticket key |
+| On completion: summary, repo links (PRs), review verdict | Written back into the note (`## Outcome` section) |
+
+Folder layout (`~/Documents/brain`):
+
+```
+tickets/
+  0. tickets - index.md            # board catalog (generated table, Dataview-friendly)
+  no-project/
+    1. o - <slug>.md
+  <project>/                        # one folder per Orca project (repo), e.g. data-manager/
+    1. w - <slug>.md
+    2. b - <slug>.md
+```
+
+- File names follow the vault rule `<n>. <st> - <slug>.md`. `<n>` is per project folder.
+- **Ticket key** = `<PREFIX>-<n>`, with the prefix per project folder (`NP` for no-project,
+  e.g. `DM` for data-manager), stored in frontmatter as `key:`.
+- **Status letter follows the board stage**, renaming the file as the vault rules require
+  (old stem kept in `aliases:`):
+
+| Board stage | `status:` | Letter |
+| --- | --- | --- |
+| Backlog, Todo (all deps met) | `open` | `o` |
+| Backlog, Todo (deps not met) | `blocked` | `b` |
+| In Progress, AI Review, Review | `in_progress` (+ `board_stage:`) | `w` |
+| Done | `done` | `x` |
+| Cancelled (new column, hidden by default) | `cancelled` | `c` |
+
+Ticket note frontmatter (TechLead work-task schema + board fields):
+
+```yaml
+---
+title: <short actionable title>
+kind: task
+task_role: ticket            # TechLead pack tasks keep task_role: work
+key: DM-4
+status: open
+board_stage: todo
+priority: none
+labels: [investigation]      # the project label is derived, not stored
+depends_on: [DM-2, NP-7]     # ticket keys (TechLead packs use sequence ints, mapped in P3)
+repo_mode: default           # none | default | manual
+project: data-manager        # Orca project name; absent for no-project
+repos: []                    # filled at start/runtime, see P2
+approval: hitl               # hitl | auto
+agent: claude
+blast_radius: { services: [], in_scope: [], out_of_scope: [] }   # optional, as TechLead
+updated: 2026-12-10
+sources: []
+tags: [kind/task, task/ticket]
+aliases: [4. o - <slug> · tickets/data-manager]
+---
+```
+
+Body: `## Objective`, `## Acceptance criteria / scenarios` (Gherkin, as TechLead), then
+`## Outcome` written by the board on completion.
+
+### Worker changes
+
+| File | Change |
+| --- | --- |
+| new `src/worker/vault.ts` | Read/write ticket notes: parse frontmatter (small YAML subset, no new dependency, or a vendored parser; decide in P1), render notes, rename on stage change, keep old stem in `aliases:`, update `0. tickets - index.md`. Watch `tickets/**` (`fs.watch`, debounced) so edits made in Obsidian show on the board. |
+| `store.ts` | Ticket list = notes from `vault.ts` merged with runtime state from storage. Writes still go through the one serial queue. |
+| `sessions.ts` `openBoard` | One global board. Its pointer file moves to `~/Documents/brain/.git/ticket-board/global.board` (inside `.git`, so it is never committed), opened in the vault's main workspace. |
+| `index.ts` `ticket.create` | Takes a project (or none), writes the note in `tickets/<project>/`. |
+| Board settings | `vaultPath` (default `~/Documents/brain`), `ticketsDir` (default `tickets`). |
+
+### Vault schema (applied, D7)
+
+`AGENTS.md` and `AGENTS.schema.md` list `tickets/<orca-project>/` in the ownership tables.
+`AGENTS.schema.md` has the Ticket page type and its frontmatter, which the plugin's note writer
+must follow.
+
+---
+
+## P2. Repo modes, runtime repos, project labels
+
+### Orca host API limits (checked in the plugin typings)
+
+| Call | Use |
+| --- | --- |
+| `project.list` → `{id, name, kind: 'git'\|'folder', path}` | Pickers; resolve a repo an agent names. |
+| `workspace.create {projectId, name, baseBranch, agent?, prompt?}` | **Git projects only**: new branch + worktree. |
+| `workspace.list` | Find the vault's main workspace. |
+| `agent.launch {workspaceId, agent, prompt}` | Start an agent in any existing workspace. **No model or effort parameter.** |
+| `terminal.create {workspaceId, command}` | Run a given command (used for the reviewer, P6). |
+
+Not in the API: registering a project with Orca. An agent can only add a repo that is already
+registered; otherwise the tool answers with `orca repo add --path …`.
+
+### Modes
+
+| `repo_mode` | Agent starts in | Notes |
+| --- | --- | --- |
+| `none` | The **vault's main checkout** (`agent.launch` in its workspace). No worktree. | Investigations write notes straight into the vault. The prompt tells agents not to edit index notes (parallel tickets would collide); the board updates `0. tickets - index.md` itself. |
+| `default` | `workspace.create` in the board's default project | No default set → runs as `none`, and the card says so. |
+| `manual` | `workspace.create` in `project:` | |
+| + runtime repos | Worktrees the agent adds with `add_repo` | Any mode. |
+
+The **primary** repo is where the agent's terminal starts. Others are **linked**; the agent works in
+their worktree paths from the same terminal.
+
+```ts
+export interface RepoLink { kind: 'branch' | 'pr' | 'commit' | 'issue' | 'other'; url: string; title?: string; at: number; by: Author }
+export interface TicketRepo {
+  projectId: string; name: string; role: 'primary' | 'linked'
+  workspaceId: string | null; path: string | null; branch: string | null
+  links: RepoLink[]; addedBy: Author; reason?: string
+}
+```
+
+`repos` is stored in the note's frontmatter (name, role, branch, links, reason), and the
+workspace ids in plugin storage.
+
+### Project label (D1)
+
+- Derived from `project:` (or the primary repo), never stored in `labels:`. Shown as a chip with
+  the project's color.
+- A ticket with linked repos shows one project chip per repo.
+- Moving a ticket to another project moves its note to `tickets/<new project>/` with a new key;
+  the old key stays in `aliases:`.
+
+### MCP tools (`src/worker/mcp.ts`)
+
+| Tool | Input | Does |
+| --- | --- | --- |
+| `list_repos` | `{ key }` | Git projects Orca knows, and the ticket's current repos. |
+| `add_repo` | `{ key, repo, reason }` | `reason` is required (D5): which part of the ticket needs code in this repo. Creates a worktree on branch `<key>-<slug>` (`workspace.create`, no agent), returns its path, records it on the ticket. Refused when the repo isn't registered (hint: `orca repo add`). Idempotent per repo. |
+| `link_repo` | `{ key, repo, kind, url, title? }` | Adds a branch/PR/commit/issue link; http(s) only. The prompt asks the agent to link every PR it opens. |
+
+`get_ticket` and `buildPrompt` gain a **Repos** block (cut first when the 4096-character prompt
+limit is hit; `get_ticket` has the full list).
+
+### UI (`src/editor/main.ts`)
+
+- New-ticket dialog and side panel (`openCreateDialog`, `renderSide`): **Project** (No project /
+  pick one) and **Repo mode**.
+- Drawer: **Repos** section (role, branch, path → `workspace.open`, link chips, "added by agent:
+  reason", "+ repo", "+ link").
+- Card (`renderCard`): project chips; PR icon when a repo has a PR link.
+
+---
+
+## P3. TechLead task packs on the board (D2)
+
+TechLead (`techlead-plan-decomposition`) keeps writing its packs where it does today:
+`projects/<repo>/initiatives/<n>. <st> - <slug>/3. tasks/<n>. <st> - [<lane>] - <slug>.md`, with
+`kind: task`, `task_role: work`, `status`, `depends_on: [<sequence ints>]`, `blast_radius`,
+`requirements`, `project_rules`.
+
+The board **shows those notes in place** (no copies):
+
+| TechLead field | Board |
+| --- | --- |
+| folder `initiatives/<slug>/3. tasks/` | label `initiative:<slug>` |
+| lane `[devops]`, `[qa]`, `[doc]`, `[q]` | label `lane:<lane>` |
+| `status` + letter | stage (`open` → Todo, `blocked` → Todo with lock, `in_progress` → In Progress, `done` → Done, `cancelled` → Cancelled) |
+| `depends_on: [1, 2]` | dependencies on the same pack's tasks 1 and 2 |
+| `blast_radius.in_scope` + the index's `project_path` | project (repo) and `repo_mode: manual` |
+| `jira:` key, when present | a link on the ticket |
+| key | `<initiative short prefix>-<sequence>`, e.g. `ER-3` |
+
+Rules:
+
+- The board changes a pack task only the way the vault rules allow: status, letter rename, old
+  stem in `aliases:`. It never rewrites objective, blast radius or acceptance criteria.
+- Starting an agent on a pack task uses the hand-off line TechLead already prints
+  ("Execute … with developer-task-execution; respect blast_radius; stop at exit criteria") as the
+  prompt opening, so the Developer skill runs as today.
+- Board settings list the packs to show (default: every pack with an `open`/`in_progress`/`blocked`
+  task). Done initiatives stay hidden.
+- Board-native tickets that turn into real implementation work can still go through
+  `architect-from-discovery` → TechLead; the investigation ticket then links the new pack.
+
+---
+
+## P4. Labels, filters, project views
+
+| Area | Change |
+| --- | --- |
+| `protocol.ts` | `Board.labels: { id, name, color }[]` (fixed palette of 8 theme-safe colors). Tickets store label names in `labels:`. Derived labels (`project`, `initiative`, `lane`) are not stored. |
+| `index.ts` | `board.update` takes `labels` (≤ 50, unique, ≤ 40 chars); removing one strips it from notes. `ticket.create/update` take `labels`. |
+| `main.ts` | Chips on cards; multi-select in the dialog and drawer; label manager in settings. **Filter row**: project (All / No project / each project), label, initiative, approval mode, kept per viewer in `localStorage`. **When the filter is one project, that project's chip is hidden on cards** (D1). |
+| Agents | Read labels (`get_ticket`, prompt); no write tool. |
+
+---
+
+## P5. Depends on
+
+| Area | Change |
+| --- | --- |
+| Model | `depends_on` in the note: ticket keys, across projects and packs (keys are unique board-wide). Derived: `blockedBy`, `blocks`. A dependency is met when that ticket is Done. |
+| Validation | No self, no unknown keys, **no cycles** (DFS). Deleting a ticket removes its key from other notes. |
+| Gate | Moving a blocked ticket into In Progress is refused ("Blocked by DM-2, NP-7"). The drawer offers **Start anyway** (`run.start { force: true }`), recorded as a system comment. |
+| Status letter | A ticket in Backlog/Todo with unmet deps is `b`, flipping to `o` when the last one is done (vault rule). |
+| Auto-start (board option, off by default) | When a ticket reaches Done, each dependent waiting in Todo that is now unblocked moves to In Progress and starts. |
+| Upstream output → downstream agent | `buildPrompt`: "Depends on: DM-2 *title* — outcome summary (cut), note path". `get_ticket` gives each dependency's full outcome and repo links. An investigation's notes thus feed the implementation tickets. |
+| UI | Drawer **Depends on** (picker by key/title) and **Blocks** list; card lock icon + "blocked by DM-2". |
+
+---
+
+## P6. Approval: automated review or HITL
+
+```ts
+export type ApprovalMode = 'hitl' | 'auto'
+// Board:  defaultApproval: ApprovalMode = 'hitl'
+//         reviewer = { agent: 'claude', model: 'claude-opus-5-5', effort: 'medium', maxRounds: 2 }   // D3
+// Ticket: approval (note frontmatter); review = { round, verdict, approvedBy, approvedAt, findings } (storage + Outcome)
+// AgentRun: role: 'work' | 'review'
+// Stage: isAutoReview — new default column "AI Review" after In Progress
+```
+
+Default columns: Backlog → Todo → In Progress → **AI Review** → Review → Done (+ hidden Cancelled).
+
+```
+In Progress ─agent done─▶ hitl ─▶ Review ─person: Approve─▶ Done
+                                         └─person: Request changes─▶ In Progress (comment typed to the agent)
+                       └▶ auto ─▶ AI Review: reviewer runs
+                                   ├ approved ─▶ Done
+                                   ├ changes requested, round < 2 ─▶ In Progress (findings → work agent)
+                                   └ changes requested, round = 2 ─▶ Review + notification (falls back to you)
+```
+
+### Starting the reviewer with a fixed model (D3)
+
+`agent.launch` has no model or effort parameter. Two ways, to try in this order:
+
+1. `terminal.create { workspaceId: <primary workspace>, command: "claude --model claude-opus-5-5 --effort medium" }`,
+   then send the review prompt with `terminal.sendText` once the CLI is ready. (The installed
+   `claude` CLI has `--model` and `--effort`.) **To verify:** that Orca reports
+   `agent.status.changed` for a Claude started this way, as it does for `agent.launch`.
+2. If not: `agent.launch` plus an `agent.launch.before` hook (needs that capability) that adds
+   the two flags to the command for reviewer runs only.
+
+The reviewer runs in the **primary workspace**, so it sees the diff (for vault tickets: the vault).
+Its prompt: ticket objective and acceptance criteria, the work agent's summary, repos and PR links,
+"review, do not edit files; call `submit_review`".
+
+| Area | Change |
+| --- | --- |
+| `runs.ts` | `moveToReview` → `afterWork(board, ticket)`, routing by approval mode. New `startReview`. |
+| `mcp.ts` | `submit_review { key, verdict: 'approved' \| 'changes_requested', findings }`, accepted only from the ticket's active `role: 'review'` run. Findings go into the thread and the note's `## Outcome`. |
+| `index.ts` | `ticket.approve`, `ticket.requestChanges { markdown }`. Dragging a `hitl` ticket to Done counts as approval and is recorded. Dragging an `auto` ticket to Done is a recorded person override. |
+| Overview | `needsYou` reason `approval` for `hitl` tickets in Review; `auto` tickets in AI Review count as running. |
+| UI | Approval select (HITL / Automated) in the dialog and side panel; card badge (person / robot); review rounds and verdicts in the thread; **Approve** / **Request changes** buttons. |
+
+**Done does not mean merged or deployed.** PRs still go through each repo's own review and CI. The
+plugin never merges.
+
+---
+
+## Tests (`src/worker/worker.test.ts`, `orca/testing` mock host, temp vault dir)
+
+- P1: create/move/rename notes, status letters, `aliases:` kept, index regenerated, an Obsidian edit
+  picked up by the watcher, runtime state survives a note rename.
+- P2: start in each mode (`agent.launch` in the vault vs `workspace.create`); `default` without a
+  default → `none`; `add_repo` without `reason` refused; unregistered repo → `orca repo add` hint;
+  `link_repo` rejects non-http URLs; prompt ≤ 4096.
+- P3: a sample TechLead pack shows with the right stages, labels, deps; a status change renames the
+  file the vault way and leaves the body untouched.
+- P4: label CRUD; project chip hidden when filtered to that project.
+- P5: cycle refused; blocked move refused; `force` works; auto-start fires; `b`/`o` letter flips.
+- P6: hitl → Review; auto → reviewer command `claude --model claude-opus-5-5 --effort medium` in the
+  primary workspace; approved → Done; changes requested → work agent restarted with findings;
+  round limit → Review + notification; `submit_review` refused from a work run.
+
+---
+
+## Open questions
+
+None. Q1–Q3 answered as D6–D8.

@@ -177,7 +177,7 @@ declare module 'orca' {
 
 // ── agents ⇄ worker: MCP tools ─────────────────────────────────────────────────
 // Served by the worker over Streamable HTTP (stateless JSON-RPC) at MCP_URL; contributed in the
-// manifest as mcpServers[{name:'tickets', url: MCP_URL}]. Every tool takes `key` ('TB-12').
+// manifest as mcpServers[{name:'ticket-board', url: MCP_URL}]. Every tool takes `key` ('TB-12').
 //
 //   get_ticket      { key }                                  → ticket as markdown (desc, comments, tasks, questions)
 //   post_comment    { key, markdown }                        → ok
@@ -187,5 +187,5 @@ declare module 'orca' {
 //                    later typed into the agent's terminal. Agent should stop and wait.
 //   complete_ticket { key, summary }                         → summary stored, ticket → review stage
 
-export const MCP_PORT = 47821
+export const MCP_PORT = 47831
 export const MCP_URL = `http://127.0.0.1:${MCP_PORT}/mcp`

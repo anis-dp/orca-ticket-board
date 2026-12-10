@@ -49,7 +49,7 @@ export function buildPrompt(ticket: Ticket): string {
   const head = `You are working on ticket ${k}: ${ticket.title}`
   const tail = [
     '',
-    `Report on the ticket with the \`tickets\` MCP tools, always passing key="${k}":`,
+    `Report on the ticket with the \`ticket-board\` MCP tools, always passing key="${k}":`,
     '1. First call set_tasks with your plan as a short checklist; keep it current with update_task.',
     '2. Use post_comment for notable progress or findings.',
     '3. When you need a decision from a person, call ask_question, then STOP and wait: the answer will be typed here as a new message.',

@@ -2,15 +2,15 @@
   "manifestVersion": 2,
   "id": "ticket-board",
   "name": "Ticket Board",
-  "version": "0.1.2",
+  "version": "0.2.0-dev",
   "description": "A kanban ticket board in Orca. Move a ticket to In Progress and its agent starts in a fresh worktree; the agent reports back on the ticket (comments, checklist, questions) and moves it to Review when done.",
   "license": "MIT",
   "author": {
-    "name": "DixitRam",
-    "url": "https://github.com/DixitRam"
+    "name": "anis-dp",
+    "url": "https://github.com/anis-dp"
   },
-  "repository": "https://github.com/DixitRam/orca-ticket-board",
-  "homepage": "https://github.com/DixitRam/orca-ticket-board#readme",
+  "repository": "https://github.com/anis-dp/orca-ticket-board",
+  "homepage": "https://github.com/anis-dp/orca-ticket-board#readme",
   "icon": "images/icon.png",
   "engines": {
     "orca": ">=1.4.276"
@@ -62,8 +62,8 @@
     ],
     "mcpServers": [
       {
-        "name": "tickets",
-        "url": "http://127.0.0.1:47821/mcp"
+        "name": "ticket-board",
+        "url": "http://127.0.0.1:47831/mcp"
       }
     ],
     "commands": [

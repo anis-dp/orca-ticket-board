@@ -1,4 +1,4 @@
-// The `tickets` MCP server agents talk to: minimal Streamable HTTP, stateless JSON-RPC over POST,
+// The `ticket-board` MCP server agents talk to: minimal Streamable HTTP, stateless JSON-RPC over POST,
 // on 127.0.0.1 only. No sessions, no SSE: every reply is application/json.
 import { createServer, type Server } from 'node:http'
 import type { Board, TaskItem, TaskStatus, Ticket } from '../protocol'
@@ -156,7 +156,7 @@ export async function handleRpc(ctx: Ctx, msg: Rpc): Promise<object | null> {
       return reply(msg.id, {
         protocolVersion: VERSIONS.includes(asked) ? asked : '2025-06-18',
         capabilities: { tools: {} },
-        serverInfo: { name: 'tickets', version: '0.1.0' },
+        serverInfo: { name: 'ticket-board', version: '0.2.0' },
         instructions: 'Report on your Orca ticket: set_tasks first, post_comment for progress, ask_question then stop, complete_ticket at the end.'
       })
     }
